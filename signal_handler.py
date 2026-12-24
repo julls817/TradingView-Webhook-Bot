@@ -21,16 +21,17 @@ INTERVAL_MAP = {
 }
 
 PAIRS = [
-    "EURUSD", "GBPUSD", "USDJPY", "AUDUSD",
-    "USDCAD", "USDCHF", "NZDUSD", "EURGBP",
-    "EURJPY", "GBPJPY", "AUDJPY", "XAUUSD", "BTCUSDT",
+    "EURUSD", "GBPUSD", "USDJPY",
+    "AUDUSD", "USDCAD", "USDCHF",
+    "NZDUSD", "EURGBP", "EURJPY",
+    "GBPJPY", "AUDJPY", "CADJPY",
+    "CHFJPY", "EURCHF", "EURAUD",
+    "EURCAD", "GBPAUD", "GBPCAD",
+    "NZDJPY", "XAUUSD", "XAGUSD",
+    "BTCUSDT", "ETHUSDT", "SOLUSDT",
 ]
 
-WATCHLIST = [
-    "EURUSD", "GBPUSD", "USDJPY", "AUDUSD",
-    "USDCAD", "XAUUSD", "EURJPY", "GBPJPY",
-]
-
+WATCHLIST = PAIRS[:]
 TF_BUTTONS = ["5m", "15m", "1h", "4h"]
 
 HORIZON_MAP = {
@@ -57,21 +58,88 @@ CHECK_DELAY_MIN = {
 
 LOG_FILE = "signals_log.json"
 DEFAULT_TF = "15m"
-DEFAULT_PAIR = "EURUSD"
+
+# Если захочешь свой стикер: пришли стикер боту @idstickerbot,
+# скопируй его file_id и вставь сюда в кавычки.
+# Пока пусто — бот отправляет анимированную мишень 🎯.
+CUSTOM_STICKER_ID = ""
 
 
-# ------------------ Вспомогательные функции ------------------
+# ------------------ Форматирование и мелочи ------------------
+
+def format_pair(symbol):
+    s = symbol.upper().strip()
+    for quote in ("USDT", "USDC", "BUSD"):
+        if s.endswith(quote) and len(s) > len(quote):
+            return f"{s[:-len(quote)]}/{quote}"
+    if len(s) == 6:
+        return f"{s[:3]}/{s[3:]}"
+    return s
+
+
+def sanitize_symbol(symbol):
+    return (
+        symbol.upper()
+        .replace("/", "")
+        .replace("-", "")
+        .replace("_", "")
+        .replace(" ", "")
+        .strip()
+    )
+
+
+def send_fun_animation(context, chat_id):
+    try:
+        if CUSTOM_STICKER_ID:
+            context.bot.send_sticker(chat_id=chat_id, sticker=CUSTOM_STICKER_ID)
+        else:
+            context.bot.send_dice(chat_id=chat_id, emoji="🎯")
+    except Exception as e:
+        print("[!] fun animation error:", e)
+
+
+def market_mood_phrase(score, verdict):
+    if verdict in ("BUY", "SELL") and score >= 70:
+        return "🔥 ОГОНЬ! Сочный сетап, глаз радуется!"
+    if verdict in ("BUY", "SELL") and score >= 45:
+        return "👌 Вроде рабочий вариант, но без фанатизма."
+    return "😴 Рынок сейчас вялый (боковик/праздники). Лучше подождать."
+
+
+# ------------------ Данные TradingView ------------------
 
 def get_tv_handler(symbol, timeframe):
     sym = symbol.upper().strip()
-    if "USDT" in sym or "BTC" in sym or "ETH" in sym:
+    if "USDT" in sym or sym in ("BTC", "ETH", "SOL"):
         return TA_Handler(
             symbol=sym,
             screener="crypto",
             exchange="BINANCE",
             interval=INTERVAL_MAP[timeframe],
         )
-    for exchange in ("FX_IDC", "OANDA"):
+
+    if sym in ("XAUUSD", "XAGUSD"):
+        for screener, exchange in (
+            ("cfd", "OANDA"),
+            ("cfd", "FX_IDC"),
+            ("forex", "FX_IDC"),
+            ("forex", "OANDA"),
+        ):
+            try:
+                h = TA_Handler(
+                    symbol=sym,
+                    screener=screener,
+                    exchange=exchange,
+                    interval=INTERVAL_MAP[timeframe],
+                )
+                h.get_analysis()
+                return h
+            except Exception:
+                continue
+        raise ValueError(f"Не удалось получить данные по {format_pair(sym)}")
+
+    last_err = None
+    for exchange in ("FX_IDC", "OANDA", "FOREXCOM"):
         try:
             h = TA_Handler(
                 symbol=sym,
@@ -81,14 +149,10 @@ def get_tv_handler(symbol, timeframe):
             )
             h.get_analysis()
             return h
-        except Exception:
+        except Exception as e:
+            last_err = e
             continue
-    return TA_Handler(
-        symbol=sym,
-        screener="forex",
-        exchange="FX_IDC",
-        interval=INTERVAL_MAP[timeframe],
-    )
+    raise ValueError(f"Не удалось получить данные по {format_pair(sym)}: {last_err}")
 
 
 def get_higher_tfs(tf):
@@ -106,15 +170,17 @@ def get_higher_tfs(tf):
 def get_session_note():
     hour = datetime.now(timezone.utc).hour
     if 0 <= hour < 7:
-        return "Азия (низкая волатильность по мажорам)"
+        return "Азия 🌙 (по мажорам часто тихо)"
     if 7 <= hour < 12:
-        return "Лондон (активная сессия)"
+        return "Лондон ☕ (активная сессия)"
     if 12 <= hour < 16:
-        return "Лондон + Нью-Йорк (пересечение, высокая волатильность)"
+        return "Лондон + Нью-Йорк ⚡ (пересечение, волатильно)"
     if 16 <= hour < 21:
-        return "Нью-Йорк (активная сессия)"
-    return "Поздняя Америка / Азия (затишье)"
+        return "Нью-Йорк 🗽 (активная сессия)"
+    return "Поздняя Америка / Азия 🛌 (затишье)"
 
+
+# ------------------ Журнал сигналов ------------------
 
 def load_log():
     if not os.path.exists(LOG_FILE):
@@ -154,15 +220,14 @@ def add_signal_to_log(pair, tf, verdict, price, tp, sl, confidence):
     save_log(data)
 
 
-# ------------------ Анализ пары ------------------
+# ------------------ Ядро анализа ------------------
 
-def analyze_pair(symbol, timeframe=DEFAULT_TF):
-    symbol = symbol.upper().strip()
+def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True):
+    symbol = sanitize_symbol(symbol)
     if timeframe not in INTERVAL_MAP:
-        return f"Неверный таймфрейм. Доступно: {', '.join(INTERVAL_MAP.keys())}"
+        raise ValueError(f"Неверный таймфрейм. Доступно: {', '.join(INTERVAL_MAP.keys())}")
 
-    current_handler = get_tv_handler(symbol, timeframe)
-    analysis = current_handler.get_analysis()
+    analysis = get_tv_handler(symbol, timeframe).get_analysis()
     summary = analysis.summary
     ind = analysis.indicators
 
@@ -179,23 +244,30 @@ def analyze_pair(symbol, timeframe=DEFAULT_TF):
 
     mtf_parts = []
     mtf_score = 0
-    for htf in get_higher_tfs(timeframe):
-        if htf not in INTERVAL_MAP:
-            continue
-        try:
-            h_rec = get_tv_handler(symbol, htf).get_analysis().summary.get("RECOMMENDATION", "NEUTRAL")
-            mtf_parts.append(f"{htf.upper()} {h_rec}")
-            if "BUY" in rec and "BUY" in h_rec:
-                mtf_score += 12
-            elif "SELL" in rec and "SELL" in h_rec:
-                mtf_score += 12
-            elif ("BUY" in rec and "SELL" in h_rec) or ("SELL" in rec and "BUY" in h_rec):
-                mtf_score -= 20
-        except Exception:
-            mtf_parts.append(f"{htf.upper()} н/д")
+    mtf_conflict = False
+
+    if include_mtf:
+        for htf in get_higher_tfs(timeframe):
+            if htf not in INTERVAL_MAP:
+                continue
+            try:
+                h_rec = get_tv_handler(symbol, htf).get_analysis().summary.get(
+                    "RECOMMENDATION", "NEUTRAL"
+                )
+                mtf_parts.append(f"{htf.upper()} {h_rec}")
+                if "BUY" in rec and "BUY" in h_rec:
+                    mtf_score += 12
+                elif "SELL" in rec and "SELL" in h_rec:
+                    mtf_score += 12
+                elif ("BUY" in rec and "SELL" in h_rec) or ("SELL" in rec and "BUY" in h_rec):
+                    mtf_score -= 25
+                    mtf_conflict = True
+                time.sleep(0.15)
+            except Exception:
+                mtf_parts.append(f"{htf.upper()} н/д")
 
     consensus = (buy_cnt - sell_cnt) / total_votes * 100.0
-    confidence = abs(consensus) * 0.75 + (15 if ("STRONG" in rec) else 5) + mtf_score
+    confidence = abs(consensus) * 0.75 + (15 if "STRONG" in rec else 5) + mtf_score
 
     warnings = []
     if adx is not None:
@@ -217,7 +289,7 @@ def analyze_pair(symbol, timeframe=DEFAULT_TF):
     if "BUY" in rec and confidence >= 25:
         verdict = "BUY"
         conf_label = "Сильный" if confidence >= 70 else ("Умеренный" if confidence >= 45 else "Спекулятивный")
-        direction_text = f"📈 Ожидается движение ВВЕРХ (BUY, {conf_label.lower()})"
+        direction_text = f"🚀 Ожидается движение ВВЕРХ (BUY, {conf_label.lower()})"
     elif "SELL" in rec and confidence >= 25:
         verdict = "SELL"
         conf_label = "Сильный" if confidence >= 70 else ("Умеренный" if confidence >= 45 else "Спекулятивный")
@@ -225,7 +297,7 @@ def analyze_pair(symbol, timeframe=DEFAULT_TF):
     else:
         verdict = "NEUTRAL"
         confidence = min(confidence, 35)
-        direction_text = "➖ Неопределённость / боковик (Ждать)"
+        direction_text = "😴 Неопределённость / боковик (Ждать)"
 
     pivots = {}
     for key, label in (
@@ -260,38 +332,97 @@ def analyze_pair(symbol, timeframe=DEFAULT_TF):
             tp = price - 1.5 * atr
             sl = price + 1.0 * atr
 
-    lines = [
-        f"📊 {symbol} — анализ {timeframe}",
-        f"Цена: {round(price, 5) if price is not None else 'н/д'}",
-        f"Вердикт: {verdict} (уверенность {confidence}%)",
-        direction_text,
-        f"Тренд старших ТФ: {', '.join(mtf_parts) if mtf_parts else 'н/д'}",
-        f"Индикаторы {timeframe}: Buy {buy_cnt} | Sell {sell_cnt} | Neutral {neutral_cnt}",
-    ]
-    if adx is not None:
-        trend_note = "тренд есть" if adx >= 25 else ("слабый/боковик" if adx < 18 else "умеренный")
-        lines.append(f"ADX: {round(adx, 1)} ({trend_note})")
-    if rsi is not None:
-        lines.append(f"RSI: {round(rsi, 1)}")
-    if atr is not None:
-        lines.append(f"ATR ({timeframe}): {round(atr, 5)}")
-    if resistance is not None or support is not None:
-        lines.append(
-            f"Ближайшие уровни: сопротивление {round(resistance, 5) if resistance else 'н/д'} | "
-            f"поддержка {round(support, 5) if support else 'н/д'}"
-        )
-    if ema20 is not None and ema50 is not None:
-        lines.append(f"EMA20: {round(ema20, 5)} | EMA50: {round(ema50, 5)}")
-    if tp is not None and sl is not None:
-        lines.append(f"Ориентир по ATR: цель ~{round(tp, 5)}, стоп ~{round(sl, 5)}")
-    lines.append(f"Горизонт: ориентировочно {HORIZON_MAP.get(timeframe, '1–4 часа')}")
-    lines.append(f"Сессия (UTC): {get_session_note()}")
-    if warnings:
-        lines.append("⚠️ Замечания: " + "; ".join(warnings))
-    lines.append("\n⚠️ Это технический анализ, а не финансовая рекомендация.")
+    score = confidence
+    if verdict == "NEUTRAL":
+        score -= 30
+    if mtf_conflict:
+        score -= 20
+    if adx is not None and adx < 18:
+        score -= 15
+    if adx is not None and adx >= 25:
+        score += 10
+    if verdict == "BUY" and resistance is not None and tp is not None:
+        if resistance < price + 0.7 * (tp - price):
+            score -= 12
+            warnings.append("Ближайшее сопротивление близко к цели")
+    if verdict == "SELL" and support is not None and tp is not None:
+        if support > price - 0.7 * (price - tp):
+            score -= 12
+            warnings.append("Ближайшая поддержка близко к цели")
+    score = int(max(0, min(100, round(score))))
 
-    add_signal_to_log(symbol, timeframe, verdict, price, tp, sl, confidence)
+    return {
+        "symbol": symbol,
+        "tf": timeframe,
+        "rec": rec,
+        "verdict": verdict,
+        "confidence": confidence,
+        "score": score,
+        "direction_text": direction_text,
+        "price": price,
+        "rsi": rsi,
+        "adx": adx,
+        "atr": atr,
+        "buy_cnt": buy_cnt,
+        "sell_cnt": sell_cnt,
+        "neutral_cnt": neutral_cnt,
+        "mtf_parts": mtf_parts,
+        "resistance": resistance,
+        "support": support,
+        "ema20": ema20,
+        "ema50": ema50,
+        "tp": tp,
+        "sl": sl,
+        "warnings": warnings,
+    }
+
+
+def format_analysis(res):
+    pair_str = format_pair(res["symbol"])
+    tf = res["tf"]
+    price = res["price"]
+    lines = [
+        f"🎯 {pair_str} — разбор на {tf}",
+        f"💰 Цена: {round(price, 5) if price is not None else 'н/д'}",
+        f"🧭 Вердикт: {res['verdict']} (уверенность {res['confidence']}%)",
+        res["direction_text"],
+        f"🐾 Старшие ТФ: {', '.join(res['mtf_parts']) if res['mtf_parts'] else 'н/д'}",
+        f"🎛 Индикаторы {tf}: Buy {res['buy_cnt']} | Sell {res['sell_cnt']} | Neutral {res['neutral_cnt']}",
+    ]
+    if res["adx"] is not None:
+        adx = res["adx"]
+        trend_note = "тренд есть" if adx >= 25 else ("слабый/боковик" if adx < 18 else "умеренный")
+        lines.append(f"⚡ ADX: {round(adx, 1)} ({trend_note})")
+    if res["rsi"] is not None:
+        lines.append(f"🌡 RSI: {round(res['rsi'], 1)}")
+    if res["atr"] is not None:
+        lines.append(f"📏 ATR ({tf}): {round(res['atr'], 5)}")
+    if res["resistance"] is not None or res["support"] is not None:
+        lines.append(
+            f"🚧 Уровни: сопротивление {round(res['resistance'], 5) if res['resistance'] else 'н/д'} | "
+            f"поддержка {round(res['support'], 5) if res['support'] else 'н/д'}"
+        )
+    if res["ema20"] is not None and res["ema50"] is not None:
+        lines.append(f"📈 EMA20: {round(res['ema20'], 5)} | EMA50: {round(res['ema50'], 5)}")
+    if res["tp"] is not None and res["sl"] is not None:
+        lines.append(f"🎯 Ориентир: цель ~{round(res['tp'], 5)}, стоп ~{round(res['sl'], 5)}")
+    lines.append(f"🕒 Горизонт: ориентировочно {HORIZON_MAP.get(tf, '1–4 часа')}")
+    lines.append(f"🌍 Сессия (UTC): {get_session_note()}")
+    if res["warnings"]:
+        lines.append("⚠️ Замечания: " + "; ".join(res["warnings"]))
+    lines.append("\n🐱 Это технический анализ, а не финансовая рекомендация.")
     return "\n".join(lines)
+
+
+def analyze_pair(symbol, timeframe=DEFAULT_TF):
+    try:
+        res = evaluate_pair(symbol, timeframe, include_mtf=True)
+    except Exception as e:
+        return f"🙈 Не удалось получить анализ по {format_pair(sanitize_symbol(symbol))}: {e}"
+    add_signal_to_log(
+        res["symbol"], res["tf"], res["verdict"], res["price"], res["tp"], res["sl"], res["confidence"]
+    )
+    return format_analysis(res)
 
 
 # ------------------ Фоновая проверка журнала ------------------
@@ -342,41 +473,46 @@ def journal_worker():
             print("[X] journal loop error:", e)
 
 
-# ------------------ Клавиатуры ------------------
+# ------------------ Клавиатура ------------------
 
 def main_keyboard():
     rows = []
-    pair_buttons = [InlineKeyboardButton(p, callback_data=f"pair|{p}") for p in PAIRS]
+    pair_buttons = [
+        InlineKeyboardButton(format_pair(p), callback_data=f"pair|{p}")
+        for p in PAIRS
+    ]
     for i in range(0, len(pair_buttons), 3):
         rows.append(pair_buttons[i:i + 3])
     tf_row = [InlineKeyboardButton(tf, callback_data=f"tf|{tf}") for tf in TF_BUTTONS]
     rows.append(tf_row)
     rows.append([
-        InlineKeyboardButton("🔍 Скан рынка", callback_data="scan"),
+        InlineKeyboardButton("🏆 Лучшая пара (Скан)", callback_data="scan"),
         InlineKeyboardButton("📈 Статистика", callback_data="stats"),
     ])
     return InlineKeyboardMarkup(rows)
 
 
-# ------------------ Обработчики Telegram ------------------
+# ------------------ Команды Telegram ------------------
 
 def start_command(update, context):
     context.chat_data["tf"] = DEFAULT_TF
     text = (
-        "Привет! Я бот для теханализа валютных пар.\n\n"
-        "Команды:\n"
-        "/menu — кнопки выбора пары и таймфрейма\n"
-        "/signal EURUSD 15m — анализ конкретной пары\n"
-        "/scan — поиск сильных сигналов по списку пар\n"
-        "/stats — статистика сбывшихся сигналов\n\n"
-        "Доступные таймфреймы: 1m, 5m, 15m, 30m, 1h, 2h, 4h, 1d"
+        "Привет-привет! 👋 Я твой карманный теханалитик 🐾\n\n"
+        "Что умею:\n"
+        "• /menu — кнопки с парами (EUR/USD, XAU/USD, BTC/USDT и др.)\n"
+        "• /signal EUR/USD 15m — разбор конкретной пары (можно и без слэша: EURUSD)\n"
+        "• /scan — выбрать лучшую пару среди всех\n"
+        "• /stats — статистика сбывшихся сигналов\n\n"
+        "Таймфреймы: 1m, 5m, 15m, 30m, 1h, 2h, 4h, 1d\n"
+        "Выбирай пару и погнали! 🚀"
     )
     update.effective_message.reply_text(text, reply_markup=main_keyboard())
 
 
 def menu_command(update, context):
     update.effective_message.reply_text(
-        "Выберите таймфрейм, затем пару для анализа:",
+        "Так-так, что смотрим? 🔮\n"
+        "Выбери таймфрейм, потом пару — или жми «🏆 Лучшая пара (Скан)»:",
         reply_markup=main_keyboard(),
     )
 
@@ -384,39 +520,85 @@ def menu_command(update, context):
 def signal_command(update, context):
     if not context.args:
         update.effective_message.reply_text(
-            "Укажи валютную пару. Пример: /signal EURUSD 15m",
+            "Напиши пару, например: /signal EUR/USD 15m\n"
+            "Можно и слитно: /signal EURUSD 15m",
             reply_markup=main_keyboard(),
         )
         return
-    symbol = context.args[0].upper()
+    symbol = sanitize_symbol(context.args[0])
     tf = context.args[1].lower() if len(context.args) > 1 else context.chat_data.get("tf", DEFAULT_TF)
+    update.effective_message.reply_text(f"🔮 Шаманю по {format_pair(symbol)} ({tf})...")
     msg = analyze_pair(symbol, tf)
     update.effective_message.reply_text(msg)
 
 
 def scan_command(update, context):
     tf = context.chat_data.get("tf", DEFAULT_TF)
-    update.effective_message.reply_text(f"🔍 Сканирую {len(WATCHLIST)} пар на {tf}...")
-    results = []
+    update.effective_message.reply_text(
+        f"🎲 Кидаю кубик удачи и сканирую {len(WATCHLIST)} пар на {tf}..."
+    )
+    send_fun_animation(context, update.effective_chat.id)
+
+    prelim = []
     for p in WATCHLIST:
         try:
             analysis = get_tv_handler(p, tf).get_analysis()
             s = analysis.summary
             buy_c, sell_c = s.get("BUY", 0), s.get("SELL", 0)
+            neut_c = s.get("NEUTRAL", 0)
             rec = s.get("RECOMMENDATION", "NEUTRAL")
-            conf = int(abs((buy_c - sell_c) / max(buy_c + sell_c + s.get("NEUTRAL", 0), 1) * 100))
-            if ("BUY" in rec or "SELL" in rec) and conf >= 25:
-                results.append((p, rec, conf))
+            total = max(buy_c + sell_c + neut_c, 1)
+            conf = int(abs((buy_c - sell_c) / total * 100))
+            if "STRONG" in rec:
+                conf += 10
+            prelim.append((p, conf, rec))
         except Exception:
             continue
-    if not results:
-        update.effective_message.reply_text("Сильных сигналов сейчас не найдено (рынок в боковике).")
+        time.sleep(0.2)
+
+    if not prelim:
+        update.effective_message.reply_text("🙈 Не удалось получить котировки. Попробуйте позже.")
         return
-    results.sort(key=lambda x: x[2], reverse=True)
-    lines = [f"🔍 Сильные сигналы ({tf}):"]
-    for p, rec, conf in results[:7]:
-        lines.append(f"• {p}: {rec} (~{conf}%)")
-    lines.append("\nДля подробного разбора нажми /menu и выбери пару.")
+
+    prelim.sort(key=lambda x: x[1], reverse=True)
+    candidates = [x[0] for x in prelim[:6]]
+
+    results = []
+    for p in candidates:
+        try:
+            res = evaluate_pair(p, tf, include_mtf=True)
+            results.append(res)
+        except Exception:
+            continue
+        time.sleep(0.2)
+
+    if not results:
+        update.effective_message.reply_text("🙈 Не удалось завершить глубокий анализ. Попробуйте позже.")
+        return
+
+    results.sort(key=lambda r: r["score"], reverse=True)
+    best = results[0]
+
+    if best["verdict"] in ("BUY", "SELL") and best["score"] >= 45:
+        add_signal_to_log(
+            best["symbol"], best["tf"], best["verdict"], best["price"], best["tp"], best["sl"], best["confidence"]
+        )
+
+    lines = [
+        "🏆 ЛУЧШАЯ ПАРА СЕЙЧАС:",
+        market_mood_phrase(best["score"], best["verdict"]),
+        "",
+        format_analysis(best),
+        f"\n⭐ Оценка качества сетапа: {best['score']}/100",
+    ]
+
+    if len(results) > 1:
+        lines.append("\n📋 Ближайшие альтернативы:")
+        for r in results[1:4]:
+            lines.append(
+                f"• {format_pair(r['symbol'])} ({r['verdict']}, уверенность {r['confidence']}%, качество {r['score']}/100)"
+            )
+    lines.append("\n💡 Для подробностей жми /menu и выбери пару.")
     update.effective_message.reply_text("\n".join(lines))
 
 
@@ -424,15 +606,18 @@ def stats_command(update, context):
     data = [x for x in load_log() if x.get("checked")]
     if not data:
         update.effective_message.reply_text(
-            "Пока нет завершённых сигналов для статистики.\n"
-            "Бот проверяет сигналы автоматически через время после выдачи."
+            "📊 Пока нет завершённых сигналов для статистики.\n"
+            "Я проверяю их автоматически через время после выдачи."
         )
         return
     wins = sum(1 for x in data if x.get("outcome") == "WIN")
     losses = sum(1 for x in data if x.get("outcome") == "LOSS")
     total = wins + losses
     wr = round(wins / total * 100, 1) if total else 0
-    lines = [f"📈 Статистика сигналов (проверено: {total})", f"Винрейт: {wr}% ({wins} WIN / {losses} LOSS)"]
+    lines = [
+        f"📈 Твоя статистика (проверено: {total})",
+        f"🎯 Винрейт: {wr}% ({wins} WIN / {losses} LOSS)",
+    ]
     by_pair = {}
     for x in data:
         p = x["pair"]
@@ -442,7 +627,7 @@ def stats_command(update, context):
         else:
             by_pair[p][1] += 1
     for p, (w, l) in sorted(by_pair.items(), key=lambda i: -(i[1][0] + i[1][1]))[:8]:
-        lines.append(f"• {p}: {w} WIN / {l} LOSS")
+        lines.append(f"• {format_pair(p)}: {w} WIN / {l} LOSS")
     update.effective_message.reply_text("\n".join(lines))
 
 
@@ -455,7 +640,7 @@ def button_callback(update, context):
         tf = data.split("|", 1)[1]
         context.chat_data["tf"] = tf
         query.edit_message_text(
-            f"Таймфрейм выбран: {tf}. Нажми пару для анализа:",
+            f"Таймфрейм выбран: {tf} ✨\nТеперь жми пару для анализа:",
             reply_markup=main_keyboard(),
         )
         return
@@ -463,11 +648,13 @@ def button_callback(update, context):
     if data.startswith("pair|"):
         pair = data.split("|", 1)[1]
         tf = context.chat_data.get("tf", DEFAULT_TF)
-        query.message.reply_text(f"⏳ Считаю {pair} ({tf})...")
+        pair_str = format_pair(pair)
+        query.message.reply_text(f"⏳ Считаю {pair_str} ({tf})...")
+        send_fun_animation(context, query.message.chat_id)
         try:
             msg = analyze_pair(pair, tf)
         except Exception as e:
-            msg = f"Не удалось получить анализ по {pair}: {e}"
+            msg = f"🙈 Не удалось получить анализ по {pair_str}: {e}"
         query.message.reply_text(msg, reply_markup=main_keyboard())
         return
 
@@ -500,4 +687,4 @@ def start_command_bot():
     dp.add_handler(CallbackQueryHandler(button_callback))
 
     updater.start_polling()
-    print("[OK] Расширенный бот слушает команды в Telegram")
+    print("[OK] Весёлый и удобный бот слушает команды в Telegram")
