@@ -64,10 +64,13 @@ CHECK_DELAY_MIN = {
 LOG_FILE = "signals_log.json"
 DEFAULT_TF = "15m"
 
-# Если хочешь свой стикер — вставь сюда file_id от @idstickerbot
+# Если хочешь свой стикер — вставь file_id от @idstickerbot
 CUSTOM_STICKER_ID = ""
 
-# Простой in-memory кэш для внешних API
+REAL_FOREX_EXCHANGES = ("FX_IDC", "OANDA", "FOREXCOM")
+REAL_CRYPTO_EXCHANGES = ("BINANCE",)
+
+# Кэш внешних запросов
 _CACHE = {}
 _CACHE_TTL = {
     "calendar": 900,
@@ -76,6 +79,7 @@ _CACHE_TTL = {
     "cot": 3600,
     "oi": 300,
     "corr": 600,
+    "tv": 60,
 }
 
 CURRENCY_SYMBOLS = ["EUR", "GBP", "USD", "JPY", "AUD", "CAD", "CHF", "NZD"]
@@ -98,13 +102,26 @@ NEWS_POS_WORDS = [
     "beat", "beats", "surge", "surges", "rally", "rallies", "gain", "gains",
     "rise", "rises", "strong", "stronger", "bullish", "optimism", "growth",
     "upgrade", "record", "profit", "profits", "jump", "jumps", "boost",
-    "positive", "hawkish", "recovery", "demand",
+    "positive", "recovery", "demand", "hawkish", "hike", "tightening",
+    "resilient", "outperform", "upside",
 ]
 NEWS_NEG_WORDS = [
     "miss", "misses", "drop", "drops", "fall", "falls", "weak", "weaker",
     "bearish", "recession", "fear", "fears", "loss", "losses", "plunge",
-    "crash", "cut", "cuts", "downgrade", "negative", "dovish", "risk",
-    "selloff", "pressure", "slump", "tumble",
+    "crash", "cut", "cuts", "downgrade", "negative", "risk", "selloff",
+    "pressure", "slump", "tumble", "dovish", "easing", "slowdown",
+    "contraction", "downside", "layoffs",
+]
+HAWKISH_WORDS = [
+    "rate hike", "hike rates", "tightening", "hawkish", "higher for longer",
+    "sticky inflation", "inflation risks", "restrictive", "raise rates",
+]
+DOVISH_WORDS = [
+    "rate cut", "cut rates", "easing", "dovish", "pivot", "recession risk",
+    "disinflation", "slowdown", "lower rates", "pause",
+]
+INVERTED_METRICS = [
+    "unemployment", "jobless", "claims", "trade balance", "budget", "deficit",
 ]
 
 
@@ -125,16 +142,6 @@ def cache_set(key, val):
     return val
 
 
-def format_pair(symbol):
-    s = symbol.upper().strip()
-    for quote in ("USDT", "USDC", "BUSD"):
-        if s.endswith(quote) and len(s) > len(quote):
-            return f"{s[:-len(quote)]}/{quote}"
-    if len(s) == 6:
-        return f"{s[:3]}/{s[3:]}"
-    return s
-
-
 def sanitize_symbol(symbol):
     return (
         symbol.upper()
@@ -144,6 +151,21 @@ def sanitize_symbol(symbol):
         .replace(" ", "")
         .strip()
     )
+
+
+def is_otc_symbol(symbol):
+    s = symbol.upper()
+    return "OTC" in s
+
+
+def format_pair(symbol):
+    s = symbol.upper().strip()
+    for quote in ("USDT", "USDC", "BUSD"):
+        if s.endswith(quote) and len(s) > len(quote):
+            return f"{s[:-len(quote)]}/{quote}"
+    if len(s) == 6:
+        return f"{s[:3]}/{s[3:]}"
+    return s
 
 
 def is_crypto(symbol):
@@ -172,79 +194,8 @@ def send_fun_animation(context, chat_id):
         print("[!] fun animation error:", e)
 
 
-def market_mood_phrase(score, verdict):
-    if verdict in ("BUY", "SELL") and score >= 70:
-        return "🔥 ОГОНЬ! Сочный сетап, глаз радуется!"
-    if verdict in ("BUY", "SELL") and score >= 45:
-        return "👌 Вроде рабочий вариант, но без фанатизма."
-    return "😴 Рынок сейчас вялый (боковик/затишье). Лучше подождать."
-
-
 def is_weekend_utc():
-    # Форекс/металлы закрыты в выходные, крипта торгуется
-    wd = datetime.now(timezone.utc).weekday()
-    return wd >= 5
-
-
-# ------------------ Данные TradingView ------------------
-
-def get_tv_handler(symbol, timeframe):
-    sym = sanitize_symbol(symbol)
-    if is_crypto(sym):
-        return TA_Handler(
-            symbol=sym,
-            screener="crypto",
-            exchange="BINANCE",
-            interval=INTERVAL_MAP[timeframe],
-        )
-
-    if sym in ("XAUUSD", "XAGUSD"):
-        for screener, exchange in (
-            ("cfd", "OANDA"),
-            ("cfd", "FX_IDC"),
-            ("forex", "FX_IDC"),
-            ("forex", "OANDA"),
-        ):
-            try:
-                h = TA_Handler(
-                    symbol=sym,
-                    screener=screener,
-                    exchange=exchange,
-                    interval=INTERVAL_MAP[timeframe],
-                )
-                h.get_analysis()
-                return h
-            except Exception:
-                continue
-        raise ValueError(f"Не удалось получить данные по {format_pair(sym)}")
-
-    last_err = None
-    for exchange in ("FX_IDC", "OANDA", "FOREXCOM"):
-        try:
-            h = TA_Handler(
-                symbol=sym,
-                screener="forex",
-                exchange=exchange,
-                interval=INTERVAL_MAP[timeframe],
-            )
-            h.get_analysis()
-            return h
-        except Exception as e:
-            last_err = e
-            continue
-    raise ValueError(f"Не удалось получить данные по {format_pair(sym)}: {last_err}")
-
-
-def get_higher_tfs(tf):
-    if tf in ("1m", "5m"):
-        return ["15m", "1h"]
-    if tf in ("15m", "30m"):
-        return ["1h", "4h"]
-    if tf in ("1h", "2h"):
-        return ["4h", "1d"]
-    if tf == "4h":
-        return ["1d"]
-    return []
+    return datetime.now(timezone.utc).weekday() >= 5
 
 
 def get_session_note():
@@ -263,73 +214,223 @@ def get_session_note():
     return "Поздняя Америка / Азия 🛌 (затишье)"
 
 
-# ------------------ Уровень 2: Экономический календарь ------------------
+# ------------------ Реальные данные TradingView (без OTC) ------------------
+
+def fetch_tv_analysis(symbol, timeframe):
+    sym = sanitize_symbol(symbol)
+    if is_otc_symbol(sym):
+        raise ValueError("OTC-пары отключены: бот работает только с реальными рынками")
+
+    cache_key = f"tv_{sym}_{timeframe}"
+    cached = cache_get(cache_key, "tv")
+    if cached is not None:
+        return cached
+
+    candidates = []
+    if is_crypto(sym):
+        for ex in REAL_CRYPTO_EXCHANGES:
+            candidates.append(("crypto", ex))
+    elif sym in ("XAUUSD", "XAGUSD"):
+        candidates = [
+            ("cfd", "OANDA"),
+            ("cfd", "FX_IDC"),
+            ("forex", "FX_IDC"),
+            ("forex", "OANDA"),
+        ]
+    else:
+        for ex in REAL_FOREX_EXCHANGES:
+            candidates.append(("forex", ex))
+
+    last_err = None
+    for screener, exchange in candidates:
+        if "OTC" in exchange.upper():
+            continue
+        try:
+            h = TA_Handler(
+                symbol=sym,
+                screener=screener,
+                exchange=exchange,
+                interval=INTERVAL_MAP[timeframe],
+            )
+            analysis = h.get_analysis()
+            ex_name = str(getattr(analysis, "exchange", exchange) or exchange)
+            sym_name = str(getattr(analysis, "symbol", sym) or sym)
+            if "OTC" in ex_name.upper() or "OTC" in sym_name.upper():
+                continue
+            meta = {
+                "exchange": ex_name,
+                "screener": str(getattr(analysis, "screener", screener) or screener),
+                "symbol": sym_name,
+                "is_otc": False,
+            }
+            return cache_set(cache_key, (analysis, meta))
+        except Exception as e:
+            last_err = e
+            continue
+
+    raise ValueError(
+        f"Нет реальных данных по {format_pair(sym)} ({timeframe}). Причина: {last_err}"
+    )
+
+
+def get_higher_tfs(tf):
+    if tf in ("1m", "5m"):
+        return ["15m", "1h"]
+    if tf in ("15m", "30m"):
+        return ["1h", "4h"]
+    if tf in ("1h", "2h"):
+        return ["4h", "1d"]
+    if tf == "4h":
+        return ["1d"]
+    return []
+
+
+# ------------------ Экономический календарь и сюрпризы ------------------
+
+def parse_econ_number(val):
+    if val is None:
+        return None
+    s = str(val).strip().replace("%", "").replace(",", "")
+    if not s or s.lower() in ("n/a", "-", "—"):
+        return None
+    mult = 1.0
+    if s.endswith("K") or s.endswith("k"):
+        mult = 1e3
+        s = s[:-1]
+    elif s.endswith("M") or s.endswith("m"):
+        mult = 1e6
+        s = s[:-1]
+    elif s.endswith("B") or s.endswith("b"):
+        mult = 1e9
+        s = s[:-1]
+    try:
+        return float(s) * mult
+    except Exception:
+        return None
+
 
 def fetch_calendar_events():
     cached = cache_get("calendar_all", "calendar")
     if cached is not None:
         return cached
     events = []
-    try:
-        url = "https://nfs.faireconomy.media/ff_calendar_thisweek.json"
-        r = requests.get(url, timeout=4, headers={"User-Agent": "Mozilla/5.0"})
-        if r.status_code == 200:
-            raw = r.json()
-            now = datetime.now(timezone.utc)
-            for ev in raw:
-                if str(ev.get("impact", "")).lower() != "high":
-                    continue
-                date_str = ev.get("date", "")
-                dt = None
-                try:
-                    # Формат ISO с offset, например 2026-12-24T15:30:00-05:00
-                    dt = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
-                    if dt.tzinfo is None:
-                        dt = dt.replace(tzinfo=timezone.utc)
-                except Exception:
-                    continue
-                # Оставляем события от -30 мин до +48 часов
-                diff_min = (dt - now).total_seconds() / 60.0
-                if -30 <= diff_min <= 48 * 60:
-                    events.append({
-                        "title": ev.get("title", "Event"),
-                        "country": str(ev.get("country", "")).upper(),
-                        "datetime": dt,
-                        "forecast": ev.get("forecast", ""),
-                        "previous": ev.get("previous", ""),
-                    })
-    except Exception as e:
-        print("[!] calendar fetch error:", e)
+    urls = [
+        "https://nfs.faireconomy.media/ff_calendar_thisweek.json",
+        "https://nfs.faireconomy.media/ff_calendar_nextweek.json",
+    ]
+    raw_all = []
+    for url in urls:
+        try:
+            r = requests.get(url, timeout=4, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code == 200:
+                raw_all.extend(r.json())
+        except Exception as e:
+            print("[!] calendar fetch error:", e)
+
+    for ev in raw_all:
+        impact = str(ev.get("impact", "")).lower()
+        if impact not in ("high", "medium"):
+            continue
+        date_str = ev.get("date", "")
+        try:
+            dt = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+        except Exception:
+            continue
+        events.append({
+            "title": ev.get("title", "Event"),
+            "country": str(ev.get("country", "")).upper(),
+            "impact": impact,
+            "datetime": dt,
+            "forecast": ev.get("forecast", ""),
+            "previous": ev.get("previous", ""),
+            "actual": ev.get("actual", ""),
+        })
+
     events.sort(key=lambda x: x["datetime"])
     return cache_set("calendar_all", events)
 
 
-def get_pair_upcoming_events(symbol, hours_ahead=24):
+def evaluate_events_for_pair(symbol, hours_ahead=24):
     events = fetch_calendar_events()
     if not events:
-        return []
+        return {"upcoming": [], "surprises": [], "bias_score": 0, "lines": []}
+
     base, quote = split_pair_currencies(symbol)
-    relevant_countries = set()
-    for cur in (base, quote):
-        if cur == "USD":
-            relevant_countries.add("USD")
-        elif cur == "XAU":
-            relevant_countries.add("USD")
-        elif cur == "XAG":
-            relevant_countries.add("USD")
-        else:
-            relevant_countries.add(cur)
+    relevant = {base, quote}
+    if "USD" in relevant or base in ("XAU", "XAG"):
+        relevant.add("USD")
+
     now = datetime.now(timezone.utc)
-    out = []
+    upcoming = []
+    surprises = []
+    bias_score = 0
+    lines = []
+
     for ev in events:
         diff_min = (ev["datetime"] - now).total_seconds() / 60.0
-        if -30 <= diff_min <= hours_ahead * 60:
-            if ev["country"] in relevant_countries or ev["country"] in ("ALL", "EUR", "USD"):
-                out.append(ev)
-    return out[:4]
+        country = ev["country"]
+        if country not in relevant and country not in ("ALL", "USD"):
+            continue
+
+        # Предстоящие события
+        if 0 <= diff_min <= hours_ahead * 60 and ev["impact"] == "high":
+            upcoming.append(ev)
+
+        # Только что вышедшие события (от -180 до +10 мин)
+        actual_num = parse_econ_number(ev.get("actual"))
+        forecast_num = parse_econ_number(ev.get("forecast"))
+        if -180 <= diff_min <= 10 and actual_num is not None and forecast_num is not None:
+            title_low = ev["title"].lower()
+            inverted = any(k in title_low for k in INVERTED_METRICS)
+            diff = actual_num - forecast_num
+            better = (diff < 0) if inverted else (diff > 0)
+            worse = (diff > 0) if inverted else (diff < 0)
+
+            if better or worse:
+                sign = 1 if better else -1
+                impact_weight = 2 if ev["impact"] == "high" else 1
+                # Для базовой валюты улучшение = плюс к паре, для котируемой — минус
+                if country == base:
+                    bias_score += sign * impact_weight
+                elif country == quote:
+                    bias_score -= sign * impact_weight
+                elif country == "USD" and base in ("XAU", "XAG"):
+                    # Сильный доллар обычно давит на золото/серебро
+                    bias_score -= sign * impact_weight
+
+                verdict_word = "лучше прогноза 🟢" if better else "хуже прогноза 🔴"
+                when_min = abs(int(diff_min))
+                when_txt = f"{when_min} мин назад" if diff_min <= 0 else f"через {when_min} мин"
+                lines.append(
+                    f"{country} {ev['title']}: факт {ev['actual']} vs прогноз {ev['forecast']} "
+                    f"({verdict_word}, {when_txt})"
+                )
+                surprises.append({
+                    "country": country,
+                    "title": ev["title"],
+                    "actual": ev["actual"],
+                    "forecast": ev["forecast"],
+                    "better": better,
+                })
+
+    upcoming.sort(key=lambda x: x["datetime"])
+    upcoming_out = []
+    for ev in upcoming[:3]:
+        diff_min = int((ev["datetime"] - now).total_seconds() / 60.0)
+        when = f"через {diff_min // 60}ч {diff_min % 60}м" if diff_min >= 60 else f"через {diff_min} мин"
+        upcoming_out.append({**ev, "when": when})
+
+    return {
+        "upcoming": upcoming_out,
+        "surprises": surprises,
+        "bias_score": bias_score,
+        "lines": lines,
+    }
 
 
-# ------------------ Уровень 2: Новостной сентимент (RSS) ------------------
+# ------------------ Новостной сентимент (RSS + hawkish/dovish) ------------------
 
 def analyze_news_sentiment(symbol):
     sym = sanitize_symbol(symbol)
@@ -339,28 +440,58 @@ def analyze_news_sentiment(symbol):
         return cached
 
     base, quote = split_pair_currencies(sym)
-    query = f"{base}{quote}=X" if not is_crypto(sym) else f"{base}-{quote}"
-    if sym in ("XAUUSD", "XAGUSD"):
-        query = "GC=F" if sym == "XAUUSD" else "SI=F"
-
     headlines = []
-    try:
-        url = f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={query}&region=US&lang=en-US"
-        r = requests.get(url, timeout=4, headers={"User-Agent": "Mozilla/5.0"})
-        if r.status_code == 200 and r.text:
-            root = ET.fromstring(r.text)
-            for item in root.findall(".//item")[:12]:
-                title = item.findtext("title") or ""
-                if title:
-                    headlines.append(title.strip())
-    except Exception as e:
-        print("[!] news fetch error:", e)
+
+    if is_crypto(sym):
+        query = f"{base} {quote} crypto"
+        urls = [
+            f"https://news.google.com/rss/search?q={requests.utils.quote(query)}&hl=en-US&gl=US&ceid=US:en"
+        ]
+    else:
+        q = f"{base} {quote} forex"
+        if sym in ("XAUUSD", "XAGUSD"):
+            q = "gold price" if sym == "XAUUSD" else "silver price"
+        urls = [
+            f"https://news.google.com/rss/search?q={requests.utils.quote(q)}&hl=en-US&gl=US&ceid=US:en",
+            f"https://feeds.finance.yahoo.com/rss/2.0/headline?s={base}{quote}=X&region=US&lang=en-US",
+        ]
+
+    for url in urls:
+        try:
+            r = requests.get(url, timeout=3, headers={"User-Agent": "Mozilla/5.0"})
+            if r.status_code == 200 and r.text:
+                root = ET.fromstring(r.text)
+                for item in root.findall(".//item")[:10]:
+                    title = item.findtext("title") or ""
+                    if title.strip():
+                        headlines.append(title.strip())
+        except Exception as e:
+            print("[!] news fetch error:", e)
+        if len(headlines) >= 8:
+            break
+
+    # убираем дубли
+    seen = set()
+    uniq = []
+    for h in headlines:
+        if h.lower() not in seen:
+            seen.add(h.lower())
+            uniq.append(h)
+    headlines = uniq[:12]
 
     if not headlines:
-        res = {"score": 0, "label": "нет свежих заголовков", "count": 0, "samples": []}
+        res = {
+            "score": 0,
+            "hawkish_dovish": "нет свежих заголовков",
+            "label": "нет данных",
+            "count": 0,
+            "samples": [],
+        }
         return cache_set(cache_key, res)
 
     score = 0
+    hawk_score = 0
+    dov_score = 0
     for h in headlines:
         low = h.lower()
         for w in NEWS_POS_WORDS:
@@ -369,6 +500,12 @@ def analyze_news_sentiment(symbol):
         for w in NEWS_NEG_WORDS:
             if re.search(rf"\b{re.escape(w)}\b", low):
                 score -= 1
+        for w in HAWKISH_WORDS:
+            if w in low:
+                hawk_score += 1
+        for w in DOVISH_WORDS:
+            if w in low:
+                dov_score += 1
 
     if score >= 3:
         label = "позитивный 🟢"
@@ -381,8 +518,16 @@ def analyze_news_sentiment(symbol):
     else:
         label = "нейтральный ⚪"
 
+    if hawk_score > dov_score:
+        hd = f"hawkish (жёсткая риторика ЦБ: {hawk_score} vs {dov_score})"
+    elif dov_score > hawk_score:
+        hd = f"dovish (мягкая риторика ЦБ: {dov_score} vs {hawk_score})"
+    else:
+        hd = "нейтральная риторика ЦБ"
+
     res = {
         "score": score,
+        "hawkish_dovish": hd,
         "label": label,
         "count": len(headlines),
         "samples": headlines[:2],
@@ -390,7 +535,7 @@ def analyze_news_sentiment(symbol):
     return cache_set(cache_key, res)
 
 
-# ------------------ Уровень 2: Сила валют ------------------
+# ------------------ Сила валют ------------------
 
 def compute_currency_strength(timeframe="1h"):
     cached = cache_get(f"strength_{timeframe}", "strength")
@@ -399,7 +544,6 @@ def compute_currency_strength(timeframe="1h"):
 
     scores = {c: 0.0 for c in CURRENCY_SYMBOLS}
     counts = {c: 0 for c in CURRENCY_SYMBOLS}
-
     pairs_for_strength = [
         "EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "NZDUSD",
         "EURGBP", "EURJPY", "GBPJPY", "AUDJPY", "CADJPY", "CHFJPY", "NZDJPY",
@@ -411,7 +555,7 @@ def compute_currency_strength(timeframe="1h"):
         if base not in scores or quote not in scores:
             continue
         try:
-            analysis = get_tv_handler(p, timeframe).get_analysis()
+            analysis, _meta = fetch_tv_analysis(p, timeframe)
             s = analysis.summary
             buy_c = s.get("BUY", 0)
             sell_c = s.get("SELL", 0)
@@ -427,7 +571,7 @@ def compute_currency_strength(timeframe="1h"):
             counts[quote] += 1
         except Exception:
             continue
-        time.sleep(0.12)
+        time.sleep(0.08)
 
     result = []
     for c in CURRENCY_SYMBOLS:
@@ -437,7 +581,7 @@ def compute_currency_strength(timeframe="1h"):
     return cache_set(f"strength_{timeframe}", result)
 
 
-# ------------------ Уровень 2: Корреляция (прокси по ТФ) ------------------
+# ------------------ Корреляция (прокси по ТФ) ------------------
 
 def pearson_corr(xs, ys):
     n = min(len(xs), len(ys))
@@ -459,11 +603,9 @@ def get_tf_changes(symbol):
     vals = []
     for tf in tfs:
         try:
-            ind = get_tv_handler(symbol, tf).get_analysis().indicators
-            ch = ind.get("change")
-            if ch is None:
-                ch = 0.0
-            vals.append(float(ch))
+            analysis, _meta = fetch_tv_analysis(symbol, tf)
+            ch = analysis.indicators.get("change")
+            vals.append(float(ch) if ch is not None else 0.0)
         except Exception:
             vals.append(0.0)
     return vals
@@ -476,12 +618,11 @@ def estimate_correlation(symbol1, symbol2):
         return cached
     c1 = get_tf_changes(symbol1)
     c2 = get_tf_changes(symbol2)
-    r = pearson_corr(c1, c2)
-    res = round(r, 2)
-    return cache_set(key, res)
+    r = round(pearson_corr(c1, c2), 2)
+    return cache_set(key, r)
 
 
-# ------------------ Уровень 3: OI + Funding (Bybit/Binance) ------------------
+# ------------------ OI + Funding для крипты ------------------
 
 def fetch_crypto_oi_funding(symbol):
     sym = sanitize_symbol(symbol).upper()
@@ -494,43 +635,28 @@ def fetch_crypto_oi_funding(symbol):
     if cached is not None:
         return cached
 
-    # Bybit v5 linear
     try:
         url = f"https://api.bybit.com/v5/market/tickers?category=linear&symbol={sym}"
         r = requests.get(url, timeout=3)
         if r.status_code == 200:
-            data = r.json()
-            items = data.get("result", {}).get("list", [])
+            items = r.json().get("result", {}).get("list", [])
             if items:
                 it = items[0]
                 oi = float(it.get("openInterest", 0) or 0)
                 fr = float(it.get("fundingRate", 0) or 0)
                 price = float(it.get("lastPrice", 0) or 0)
                 oi_usd = oi * price if price else oi
-                res = {
-                    "symbol": sym,
-                    "oi": oi,
-                    "oi_usd": oi_usd,
-                    "funding": fr,
-                    "source": "Bybit",
-                }
+                res = {"symbol": sym, "oi": oi, "oi_usd": oi_usd, "funding": fr, "source": "Bybit"}
                 return cache_set(key, res)
     except Exception as e:
         print("[!] Bybit OI error:", e)
 
-    # Запасной вариант: Binance futures
     try:
         url = f"https://fapi.binance.com/fapi/v1/openInterest?symbol={sym}"
         r = requests.get(url, timeout=3)
         if r.status_code == 200:
             oi = float(r.json().get("openInterest", 0))
-            res = {
-                "symbol": sym,
-                "oi": oi,
-                "oi_usd": None,
-                "funding": None,
-                "source": "Binance",
-            }
+            res = {"symbol": sym, "oi": oi, "oi_usd": None, "funding": None, "source": "Binance"}
             return cache_set(key, res)
     except Exception as e:
         print("[!] Binance OI error:", e)
@@ -538,24 +664,21 @@ def fetch_crypto_oi_funding(symbol):
     return cache_set(key, {"error": True})
 
 
-# ------------------ Уровень 3: COT (CFTC) ------------------
+# ------------------ COT (CFTC) ------------------
 
 def fetch_cot_data():
     cached = cache_get("cot_all", "cot")
     if cached is not None:
         return cached
-
     out = {}
     try:
-        # Socrata API CFTC: Legacy Futures Only
         url = (
             "https://publicreporting.cftc.gov/resource/6dca-aqww.json"
             "?$limit=200&$order=report_date_as_yyyy_mm_dd%20DESC"
         )
         r = requests.get(url, timeout=4, headers={"User-Agent": "Mozilla/5.0"})
         if r.status_code == 200:
-            rows = r.json()
-            for row in rows:
+            for row in r.json():
                 market = str(row.get("market_and_exchange_names", "")).upper()
                 for cur, needle in CFTC_MAP.items():
                     if needle in market and cur not in out:
@@ -574,18 +697,16 @@ def fetch_cot_data():
                             short_pos = float(short_pos)
                         except Exception:
                             long_pos = short_pos = 0.0
-                        net = long_pos - short_pos
                         out[cur] = {
                             "market": row.get("market_and_exchange_names", ""),
                             "date": row.get("report_date_as_yyyy_mm_dd", ""),
                             "long": long_pos,
                             "short": short_pos,
-                            "net": net,
+                            "net": long_pos - short_pos,
                         }
                         break
     except Exception as e:
         print("[!] CFTC COT error:", e)
-
     return cache_set("cot_all", out)
 
 
@@ -599,14 +720,13 @@ def get_pair_cot(symbol):
         if cur == "USDT":
             cur = "USD"
         if cur in cot:
-            d = cot[cur]
-            net = d["net"]
+            net = cot[cur]["net"]
             label = "нетто-лонг 🟢" if net > 0 else ("нетто-шорт 🔴" if net < 0 else "нейтрально")
             parts.append(f"{cur}: {label} ({int(net):+d})")
     return parts
 
 
-# ------------------ Журнал сигналов ------------------
+# ------------------ Журнал и честная калибровка ------------------
 
 def load_log():
     if not os.path.exists(LOG_FILE):
@@ -621,12 +741,14 @@ def load_log():
 def save_log(data):
     try:
         with open(LOG_FILE, "w", encoding="utf-8") as f:
-            json.dump(data[-300:], f, ensure_ascii=False, indent=2)
+            json.dump(data[-500:], f, ensure_ascii=False, indent=2)
     except Exception as e:
         print("[X] log save error:", e)
 
 
-def add_signal_to_log(pair, tf, verdict, price, tp, sl, confidence):
+def add_signal_to_log(
+    pair, tf, verdict, price, tp, sl, raw_confidence, calibrated_confidence
+):
     if verdict not in ("BUY", "SELL") or price is None:
         return
     data = load_log()
@@ -638,15 +760,114 @@ def add_signal_to_log(pair, tf, verdict, price, tp, sl, confidence):
         "entry": float(price),
         "tp": float(tp) if tp is not None else None,
         "sl": float(sl) if sl is not None else None,
-        "confidence": confidence,
+        "raw_confidence": int(raw_confidence),
+        "calibrated_confidence": int(calibrated_confidence),
         "checked": False,
         "outcome": None,
         "exit_price": None,
+        "checked_at": None,
     })
     save_log(data)
 
 
-# ------------------ Уровень 1: Расширенный анализ индикаторов ------------------
+def compute_calibration():
+    log = load_log()
+    checked = [
+        x for x in log
+        if x.get("checked") and x.get("outcome") in ("WIN", "LOSS")
+    ]
+    total = len(checked)
+    if total == 0:
+        return {
+            "total": 0,
+            "wins": 0,
+            "losses": 0,
+            "winrate": None,
+            "brier": None,
+            "bins": [],
+            "global_wr": 0.5,
+        }
+
+    wins = sum(1 for x in checked if x["outcome"] == "WIN")
+    losses = total - wins
+    global_wr = wins / total
+
+    brier_sum = 0.0
+    for x in checked:
+        p = x.get("raw_confidence", x.get("confidence", 50)) / 100.0
+        y = 1.0 if x["outcome"] == "WIN" else 0.0
+        brier_sum += (p - y) ** 2
+    brier = brier_sum / total
+
+    bins_def = [(20, 44), (45, 59), (60, 74), (75, 95)]
+    bins = []
+    for lo, hi in bins_def:
+        items = [
+            x for x in checked
+            if lo <= x.get("raw_confidence", x.get("confidence", 50)) <= hi
+        ]
+        n = len(items)
+        if n > 0:
+            w = sum(1 for x in items if x["outcome"] == "WIN")
+            emp = w / n
+            avg_pred = sum(
+                x.get("raw_confidence", x.get("confidence", 50)) for x in items
+            ) / n / 100.0
+            alpha = 3.0
+            adj = (w + alpha * global_wr) / (n + alpha)
+        else:
+            w = 0
+            emp = None
+            avg_pred = None
+            adj = global_wr
+        bins.append({
+            "lo": lo,
+            "hi": hi,
+            "n": n,
+            "wins": w,
+            "emp": emp,
+            "avg_pred": avg_pred,
+            "adj": adj,
+        })
+
+    return {
+        "total": total,
+        "wins": wins,
+        "losses": losses,
+        "winrate": round(global_wr * 100, 1),
+        "brier": round(brier, 3),
+        "bins": bins,
+        "global_wr": global_wr,
+    }
+
+
+def apply_calibration(raw_conf, cal):
+    total = cal["total"]
+    if total < 8:
+        adjusted = raw_conf * 0.92 if raw_conf > 65 else raw_conf
+        adjusted = int(max(5, min(95, round(adjusted))))
+        return adjusted, f"сырая (мало истории: {total}/8)"
+
+    chosen = None
+    for b in cal["bins"]:
+        if b["lo"] <= raw_conf <= b["hi"]:
+            chosen = b
+            break
+
+    if chosen and chosen["n"] >= 5:
+        target = chosen["adj"] * 100.0
+        adjusted = raw_conf * 0.45 + target * 0.55
+        note = f"калибр. по корзине {chosen['lo']}-{chosen['hi']}% (n={chosen['n']})"
+    else:
+        target = cal["global_wr"] * 100.0
+        adjusted = raw_conf * 0.65 + target * 0.35
+        note = f"калибр. по общей истории (n={total})"
+
+    adjusted = int(max(5, min(92, round(adjusted))))
+    return adjusted, note
+
+
+# ------------------ Режим рынка и техническая оценка ------------------
 
 def detect_market_regime(adx, atr_pct, bb_width_pct, vol_d):
     if adx is None:
@@ -662,12 +883,22 @@ def detect_market_regime(adx, atr_pct, bb_width_pct, vol_d):
     return "УМЕРЕННЫЙ РЫНОК / переходный режим"
 
 
+def market_mood_phrase(score, verdict):
+    if verdict in ("BUY", "SELL") and score >= 70:
+        return "🔥 ОГОНЬ! Сочный сетап, глаз радуется!"
+    if verdict in ("BUY", "SELL") and score >= 45:
+        return "👌 Вроде рабочий вариант, но без фанатизма."
+    return "😴 Рынок сейчас вялый (боковик/затишье). Лучше подождать."
+
+
 def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=True):
     symbol = sanitize_symbol(symbol)
+    if is_otc_symbol(symbol):
+        raise ValueError("OTC-пары не анализируются: выбери реальную пару (EUR/USD, XAU/USD и т.д.)")
     if timeframe not in INTERVAL_MAP:
         raise ValueError(f"Неверный таймфрейм. Доступно: {', '.join(INTERVAL_MAP.keys())}")
 
-    analysis = get_tv_handler(symbol, timeframe).get_analysis()
+    analysis, meta = fetch_tv_analysis(symbol, timeframe)
     summary = analysis.summary
     ind = analysis.indicators
 
@@ -727,9 +958,8 @@ def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=
             if htf not in INTERVAL_MAP:
                 continue
             try:
-                h_rec = get_tv_handler(symbol, htf).get_analysis().summary.get(
-                    "RECOMMENDATION", "NEUTRAL"
-                )
+                h_analysis, _h_meta = fetch_tv_analysis(symbol, htf)
+                h_rec = h_analysis.summary.get("RECOMMENDATION", "NEUTRAL")
                 mtf_parts.append(f"{htf.upper()} {h_rec}")
                 if "BUY" in rec and "BUY" in h_rec:
                     mtf_score += 12
@@ -738,91 +968,84 @@ def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=
                 elif ("BUY" in rec and "SELL" in h_rec) or ("SELL" in rec and "BUY" in h_rec):
                     mtf_score -= 25
                     mtf_conflict = True
-                time.sleep(0.12)
             except Exception:
                 mtf_parts.append(f"{htf.upper()} н/д")
 
     consensus = (buy_cnt - sell_cnt) / total_votes * 100.0
-    confidence = abs(consensus) * 0.72 + (15 if "STRONG" in rec else 5) + mtf_score
+    raw_confidence = abs(consensus) * 0.72 + (15 if "STRONG" in rec else 5) + mtf_score
 
     warnings = []
     confirmations = []
 
-    # ADX
     if adx is not None:
         if adx < 18:
-            confidence -= 15
+            raw_confidence -= 15
             warnings.append(f"ADX {round(adx, 1)} — слабый тренд / флэт")
         elif adx >= 25 and ("BUY" in rec or "SELL" in rec):
-            confidence += 8
+            raw_confidence += 8
             confirmations.append("ADX подтверждает тренд")
 
-    # RSI
     if rsi is not None:
         if "BUY" in rec and rsi > 70:
-            confidence -= 10
+            raw_confidence -= 10
             warnings.append(f"RSI {round(rsi, 1)} — перекупленность")
         elif "BUY" in rec and 45 <= rsi <= 68:
-            confidence += 4
+            raw_confidence += 4
         if "SELL" in rec and rsi < 30:
-            confidence -= 10
+            raw_confidence -= 10
             warnings.append(f"RSI {round(rsi, 1)} — перепроданность")
         elif "SELL" in rec and 32 <= rsi <= 55:
-            confidence += 4
+            raw_confidence += 4
 
-    # Stoch RSI / Stoch K,D
     if stoch_rsi_k is not None:
         if "BUY" in rec and stoch_rsi_k > 85:
-            confidence -= 7
+            raw_confidence -= 7
             warnings.append(f"Stoch RSI {round(stoch_rsi_k, 1)} — перегрев")
         elif "SELL" in rec and stoch_rsi_k < 15:
-            confidence -= 7
+            raw_confidence -= 7
             warnings.append(f"Stoch RSI {round(stoch_rsi_k, 1)} — перепроданность")
     if stoch_k is not None and stoch_d is not None:
         if "BUY" in rec and stoch_k > stoch_d and stoch_k < 80:
-            confidence += 3
+            raw_confidence += 3
         if "SELL" in rec and stoch_k < stoch_d and stoch_k > 20:
-            confidence += 3
+            raw_confidence += 3
 
-    # CCI20
     if cci20 is not None:
         if "BUY" in rec and cci20 > 100:
-            confidence += 4
+            raw_confidence += 4
         elif "BUY" in rec and cci20 < -100:
-            confidence -= 8
+            raw_confidence -= 8
             warnings.append(f"CCI20 {round(cci20, 1)} против BUY")
         if "SELL" in rec and cci20 < -100:
-            confidence += 4
+            raw_confidence += 4
         elif "SELL" in rec and cci20 > 100:
-            confidence -= 8
+            raw_confidence -= 8
             warnings.append(f"CCI20 {round(cci20, 1)} против SELL")
 
-    # Williams %R
     if will_r is not None:
         if "BUY" in rec and will_r < -85:
-            confidence -= 5
+            raw_confidence -= 5
         if "SELL" in rec and will_r > -15:
-            confidence -= 5
+            raw_confidence -= 5
 
-    # Momentum / MFI
     if mom is not None:
         if "BUY" in rec and mom > 0:
-            confidence += 3
+            raw_confidence += 3
         elif "BUY" in rec and mom < 0:
-            confidence -= 4
+            raw_confidence -= 4
         if "SELL" in rec and mom < 0:
-            confidence += 3
+            raw_confidence += 3
         elif "SELL" in rec and mom > 0:
-            confidence -= 4
+            raw_confidence -= 4
+
     if mfi is not None:
         if "BUY" in rec and mfi > 80:
-            confidence -= 5
+            raw_confidence -= 5
             warnings.append(f"MFI {round(mfi, 1)} — перекупленность")
         if "SELL" in rec and mfi < 20:
-            confidence -= 5
+            raw_confidence -= 5
             warnings.append(f"MFI {round(mfi, 1)} — перепроданность")
 
-    # Долгосрочные MA / Ichimoku / VWMA
     long_ma_checks = []
     if price is not None:
         if ema200 is not None:
@@ -837,34 +1060,45 @@ def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=
             above = sum(1 for _, flag in long_ma_checks if flag)
             total_ma = len(long_ma_checks)
             if "BUY" in rec and above >= total_ma - 1:
-                confidence += 5
+                raw_confidence += 5
                 confirmations.append("Цена выше долгосрочных средних")
             elif "SELL" in rec and above <= 1:
-                confidence += 5
+                raw_confidence += 5
                 confirmations.append("Цена ниже долгосрочных средних")
             elif "BUY" in rec and above <= 1:
-                confidence -= 8
+                raw_confidence -= 8
                 warnings.append("Цена ниже долгосрочных средних (контртренд)")
             elif "SELL" in rec and above >= total_ma - 1:
-                confidence -= 8
+                raw_confidence -= 8
                 warnings.append("Цена выше долгосрочных средних (контртренд)")
 
-    confidence = int(max(5, min(95, round(confidence))))
+    raw_confidence = int(max(5, min(95, round(raw_confidence))))
 
-    if "BUY" in rec and confidence >= 25:
+    # Калибровка по реальной истории
+    cal = compute_calibration()
+    calibrated_confidence, calibration_note = apply_calibration(raw_confidence, cal)
+
+    # Итоговый вердикт использует калиброванную уверенность, чтобы не завышать
+    if "BUY" in rec and calibrated_confidence >= 25:
         verdict = "BUY"
-        conf_label = "Сильный" if confidence >= 70 else ("Умеренный" if confidence >= 45 else "Спекулятивный")
+        conf_label = (
+            "Сильный" if calibrated_confidence >= 65
+            else ("Умеренный" if calibrated_confidence >= 45 else "Спекулятивный")
+        )
         direction_text = f"🚀 Ожидается движение ВВЕРХ (BUY, {conf_label.lower()})"
-    elif "SELL" in rec and confidence >= 25:
+    elif "SELL" in rec and calibrated_confidence >= 25:
         verdict = "SELL"
-        conf_label = "Сильный" if confidence >= 70 else ("Умеренный" if confidence >= 45 else "Спекулятивный")
+        conf_label = (
+            "Сильный" if calibrated_confidence >= 65
+            else ("Умеренный" if calibrated_confidence >= 45 else "Спекулятивный")
+        )
         direction_text = f"📉 Ожидается движение ВНИЗ (SELL, {conf_label.lower()})"
     else:
         verdict = "NEUTRAL"
-        confidence = min(confidence, 35)
+        calibrated_confidence = min(calibrated_confidence, 35)
         direction_text = "😴 Неопределённость / боковик (Ждать)"
 
-    # Уровни: Classic + Fibonacci + Camarilla + Woodie
+    # Pivot Points (Classic, Fibonacci, Camarilla, Woodie)
     pivots = {}
     for prefix, label_prefix in (
         ("Pivot.M.Classic", "C"),
@@ -884,10 +1118,8 @@ def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=
             if val is not None:
                 pivots[f"{label_prefix}.{name}"] = val
 
-    resistance = None
-    support = None
-    resistance_src = None
-    support_src = None
+    resistance = support = None
+    resistance_src = support_src = None
     if price is not None:
         res_candidates = [(k, v) for k, v in pivots.items() if v > price]
         sup_candidates = [(k, v) for k, v in pivots.items() if v < price]
@@ -896,12 +1128,10 @@ def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=
         if sup_candidates:
             support_src, support = max(sup_candidates, key=lambda x: x[1])
 
-    # Volume Profile proxy: POC = VWMA (или EMA20/BB basis), Value Area = BB lower..upper
     poc_proxy = vwma if vwma is not None else (bb_basis if bb_basis is not None else ema20)
     va_low = bb_lower
     va_high = bb_upper
 
-    # TP / SL по ATR
     tp = sl = None
     if price is not None and atr is not None and verdict in ("BUY", "SELL"):
         if verdict == "BUY":
@@ -911,8 +1141,8 @@ def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=
             tp = price - 1.5 * atr
             sl = price + 1.0 * atr
 
-    # Оценка качества сетапа
-    score = confidence
+    # Оценка качества (использует калиброванную уверенность)
+    score = calibrated_confidence
     if verdict == "NEUTRAL":
         score -= 30
     if mtf_conflict:
@@ -931,80 +1161,155 @@ def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=
         if support > price - 0.7 * (price - tp):
             score -= 12
             warnings.append("Ближайшая поддержка близко к цели")
-    score = int(max(0, min(100, round(score))))
 
-    # Микроструктура / ликвидность (прокси)
-    microstructure = []
-    if price and atr:
-        spread_proxy_pct = (atr / price) * 100.0 * 0.08  # очень грубый прокси спреда
-        microstructure.append(f"прокси-спред ~{round(spread_proxy_pct, 3)}%")
-    if vol_d is not None:
-        microstructure.append(f"Volatility.D {round(vol_d, 2)}")
-    if is_weekend_utc() and not is_crypto(symbol):
-        warnings.append("Выходные: форекс/металлы закрыты")
-
-    # Макро/контекст (календарь, новости, корреляция, OI/COT)
+    # Макро/новости/календарь
     macro_lines = []
     news_info = None
-    upcoming_events = []
+    events_info = None
     corr_info = None
     oi_funding = None
     cot_parts = None
+    strength_info = None
 
     if include_macro:
         try:
-            upcoming_events = get_pair_upcoming_events(symbol, hours_ahead=24)
+            events_info = evaluate_events_for_pair(symbol, hours_ahead=24)
         except Exception as e:
-            print("[!] upcoming events error:", e)
+            print("[!] events eval error:", e)
+            events_info = None
+
         try:
             news_info = analyze_news_sentiment(symbol)
         except Exception as e:
-            print("[!] news sentiment error:", e)
+            print("[!] news error:", e)
+
         try:
-            # Корреляция с USD-прокси (EURUSD или USDJPY/DXY)
             ref = "EURUSD" if symbol != "EURUSD" else "GBPUSD"
             corr_info = (ref, estimate_correlation(symbol, ref))
         except Exception as e:
-            print("[!] correlation error:", e)
+            print("[!] corr error:", e)
+
         try:
             oi_funding = fetch_crypto_oi_funding(symbol)
         except Exception as e:
             print("[!] oi error:", e)
+
         try:
             cot_parts = get_pair_cot(symbol)
         except Exception as e:
             print("[!] cot error:", e)
 
-        if upcoming_events:
-            ev_strs = []
-            for ev in upcoming_events[:2]:
-                diff_min = int((ev["datetime"] - datetime.now(timezone.utc)).total_seconds() / 60)
-                when = f"через {diff_min} мин" if diff_min >= 0 else f"{abs(diff_min)} мин назад"
-                ev_strs.append(f"{ev['country']} {ev['title']} ({when})")
-            macro_lines.append("📰 Календарь: " + "; ".join(ev_strs))
+        # Учитываем новостной сюрприз в оценке (без фанатизма)
+        if events_info and events_info.get("bias_score"):
+            bias = events_info["bias_score"]
+            # bias > 0 — в пользу базовой валюты (для пары)
+            if verdict == "BUY" and bias > 0:
+                score += min(8, bias * 3)
+                confirmations.append("Свежие макро-данные в пользу роста пары")
+            elif verdict == "SELL" and bias < 0:
+                score += min(8, abs(bias) * 3)
+                confirmations.append("Свежие макро-данные в пользу снижения пары")
+            elif verdict == "BUY" and bias < 0:
+                score -= min(8, abs(bias) * 3)
+                warnings.append("Свежие макро-данные против BUY")
+            elif verdict == "SELL" and bias > 0:
+                score -= min(8, bias * 3)
+                warnings.append("Свежие макро-данные против SELL")
+
+        if events_info and events_info.get("upcoming"):
+            next_ev = events_info["upcoming"][0]
+            warnings.append(
+                f"Скоро важное событие: {next_ev['country']} {next_ev['title']} ({next_ev['when']})"
+            )
+
+        if news_info and news_info.get("count", 0) > 0:
+            n_score = news_info.get("score", 0)
+            if verdict == "BUY" and n_score >= 3:
+                confirmations.append("Новостной фон позитивный")
+            elif verdict == "SELL" and n_score <= -3:
+                confirmations.append("Новостной фон негативный")
+            elif verdict == "BUY" and n_score <= -3:
+                warnings.append("Новостной фон негативный против BUY")
+            elif verdict == "SELL" and n_score >= 3:
+                warnings.append("Новостной фон позитивный против SELL")
+
+        # Сила валют (если есть)
+        try:
+            base, quote = split_pair_currencies(symbol)
+            if base in CURRENCY_SYMBOLS and quote in CURRENCY_SYMBOLS:
+                st = compute_currency_strength(timeframe)
+                st_map = {c: v for c, v in st}
+                b_str = st_map.get(base, 0)
+                q_str = st_map.get(quote, 0)
+                strength_info = f"{base} {b_str:+} vs {quote} {q_str:+}"
+                diff_str = b_str - q_str
+                if verdict == "BUY" and diff_str > 15:
+                    confirmations.append("Сила валют на стороне BUY")
+                    score += 5
+                elif verdict == "SELL" and diff_str < -15:
+                    confirmations.append("Сила валют на стороне SELL")
+                    score += 5
+                elif verdict == "BUY" and diff_str < -15:
+                    warnings.append("Сила валют против BUY")
+                    score -= 5
+                elif verdict == "SELL" and diff_str > 15:
+                    warnings.append("Сила валют против SELL")
+                    score -= 5
+        except Exception as e:
+            print("[!] strength integration error:", e)
+
+        if events_info and events_info.get("lines"):
+            macro_lines.append("📰 Свежие данные: " + "; ".join(events_info["lines"][:2]))
+        if events_info and events_info.get("upcoming"):
+            ev_strs = [
+                f"{ev['country']} {ev['title']} ({ev['when']})"
+                for ev in events_info["upcoming"][:2]
+            ]
+            macro_lines.append("📅 Скоро: " + "; ".join(ev_strs))
         if news_info and news_info.get("count", 0) > 0:
             macro_lines.append(
-                f"🗞 Новости: {news_info['label']} (заголовков: {news_info['count']})"
+                f"🗞 Новости: {news_info['label']} | Риторика ЦБ: {news_info['hawkish_dovish']} (заголовков: {news_info['count']})"
             )
         if corr_info:
             ref, r = corr_info
-            note = "высокая корреляция" if abs(r) >= 0.7 else ("средняя" if abs(r) >= 0.4 else "слабая")
+            note = "высокая" if abs(r) >= 0.7 else ("средняя" if abs(r) >= 0.4 else "слабая")
             sign = "прямая" if r >= 0 else "обратная"
             macro_lines.append(f"🔗 Корреляция с {format_pair(ref)}: {r} ({sign}, {note})")
         if oi_funding and not oi_funding.get("error"):
-            oi_txt = f"OI ~{int(oi_funding['oi_usd']):,}$" if oi_funding.get("oi_usd") else f"OI {int(oi_funding['oi'])}"
+            oi_txt = (
+                f"OI ~{int(oi_funding['oi_usd']):,}$"
+                if oi_funding.get("oi_usd")
+                else f"OI {int(oi_funding['oi'])}"
+            )
             fr = oi_funding.get("funding")
             fr_txt = f", funding {round(fr * 100, 3)}%" if fr is not None else ""
             macro_lines.append(f"🏦 {oi_funding['source']}: {oi_txt}{fr_txt}")
         if cot_parts:
             macro_lines.append("🏛 COT: " + "; ".join(cot_parts))
 
+    # Проверка выходных
+    if is_weekend_utc() and not is_crypto(symbol):
+        warnings.append("Выходные: форекс/металлы закрыты, котировки могут быть неактуальны")
+
+    # Микроструктура (прокси)
+    microstructure = []
+    if price and atr:
+        spread_proxy_pct = (atr / price) * 100.0 * 0.08
+        microstructure.append(f"прокси-спред ~{round(spread_proxy_pct, 3)}%")
+    if vol_d is not None:
+        microstructure.append(f"Volatility.D {round(vol_d, 2)}")
+
+    score = int(max(0, min(100, round(score))))
+
     return {
         "symbol": symbol,
         "tf": timeframe,
+        "meta": meta,
         "rec": rec,
         "verdict": verdict,
-        "confidence": confidence,
+        "raw_confidence": raw_confidence,
+        "confidence": calibrated_confidence,
+        "calibration_note": calibration_note,
         "score": score,
         "direction_text": direction_text,
         "price": price,
@@ -1053,6 +1358,7 @@ def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=
         "macro_lines": macro_lines,
         "confirmations": confirmations,
         "warnings": warnings,
+        "strength_info": strength_info,
     }
 
 
@@ -1060,55 +1366,91 @@ def format_analysis(res):
     pair_str = format_pair(res["symbol"])
     tf = res["tf"]
     price = res["price"]
+    meta = res["meta"]
+    source_txt = f"{meta.get('exchange', '?')} ({meta.get('screener', '?')})"
+
+    # ================= ГЛАВНОЕ (верх) =================
     lines = [
-        f"🎯 {pair_str} — разбор на {tf}",
-        f"💰 Цена: {round(price, 5) if price is not None else 'н/д'}",
-        f"🧭 Вердикт: {res['verdict']} (уверенность {res['confidence']}%)",
-        res["direction_text"],
-        f"📐 Режим рынка: {res['regime']}",
-        f"🐾 Старшие ТФ: {', '.join(res['mtf_parts']) if res['mtf_parts'] else 'н/д'}",
-        f"🎛 Голоса {tf}: Buy {res['buy_cnt']} | Sell {res['sell_cnt']} | Neutral {res['neutral_cnt']}",
-        "",
+        f"🎯 {pair_str} | {tf} | ✅ Реальный рынок: {source_txt}",
+        "━━━━━━━━━━━━━━━━━━━━",
+        f"🧭 ГЛАВНЫЙ ВЫВОД: {res['verdict']}",
+        f"🔥 Уверенность: {res['confidence']}% (калиброванная; сырая {res['raw_confidence']}%)",
+        f"   ↳ {res['direction_text']}",
     ]
-
-    # Свечные / ценовые данные
-    if res["open"] is not None and res["high"] is not None and res["low"] is not None:
-        lines.append(
-            f"🕯 O/H/L: {round(res['open'], 5)} / {round(res['high'], 5)} / {round(res['low'], 5)}"
+    if res["price"] is not None:
+        lines.append(f"💰 Цена сейчас: {round(res['price'], 5)}")
+    if res["tp"] is not None and res["sl"] is not None:
+        lines.append(f"🎯 Цель (TP): ~{round(res['tp'], 5)}")
+        lines.append(f"🛑 Стоп (SL): ~{round(res['sl'], 5)}")
+    lines.append(f"🕒 Горизонт: {HORIZON_MAP.get(tf, '1–4 часа')}")
+    if res["resistance"] is not None or res["support"] is not None:
+        res_str = (
+            f"{round(res['resistance'], 5)} ({res['resistance_src']})"
+            if res["resistance"] is not None else "н/д"
         )
-    if res["change_pct"] is not None:
-        lines.append(f"📈 Изменение: {round(res['change_pct'], 3)}%")
-    if res["volume"] is not None:
-        lines.append(f"📦 Объём: {res['volume']}")
+        sup_str = (
+            f"{round(res['support'], 5)} ({res['support_src']})"
+            if res["support"] is not None else "н/д"
+        )
+        lines.append(f"🚧 Ближ. сопротивление: {res_str} | поддержка: {sup_str}")
 
-    # Индикаторы
-    ind_line = []
+    # ================= КОНТЕКСТ И ПОДТВЕРЖДЕНИЯ =================
+    lines.append("\n📌 КОНТЕКСТ РЫНКА:")
+    lines.append(f"• Режим: {res['regime']}")
+    lines.append(
+        f"• Старшие ТФ: {', '.join(res['mtf_parts']) if res['mtf_parts'] else 'н/д'}"
+    )
+    if res["strength_info"]:
+        lines.append(f"• Сила валют: {res['strength_info']}")
+    lines.append(f"• Сессия (UTC): {get_session_note()}")
+    if res["calibration_note"]:
+        lines.append(f"• Калибровка: {res['calibration_note']}")
+
+    if res["confirmations"]:
+        lines.append("\n✅ ПОДТВЕРЖДЕНИЯ:")
+        for c in res["confirmations"][:5]:
+            lines.append(f"• {c}")
+
+    if res["warnings"]:
+        lines.append("\n⚠️ РИСКИ / ВНИМАНИЕ:")
+        for w in res["warnings"][:6]:
+            lines.append(f"• {w}")
+
+    if res["macro_lines"]:
+        lines.append("\n🌍 МАКРО И НОВОСТИ:")
+        for ml in res["macro_lines"]:
+            lines.append(ml)
+
+    # ================= ВТОРОСТЕПЕННЫЕ ДЕТАЛИ (низ) =================
+    lines.append("\n🔍 ВТОРОСТЕПЕННЫЕ ДЕТАЛИ:")
+    lines.append(
+        f"• Голоса индикаторов {tf}: Buy {res['buy_cnt']} | Sell {res['sell_cnt']} | Neutral {res['neutral_cnt']}"
+    )
+
+    osc1 = []
     if res["adx"] is not None:
-        adx = res["adx"]
-        trend_note = "тренд" if adx >= 25 else ("флэт" if adx < 18 else "умеренно")
-        ind_line.append(f"ADX {round(adx, 1)} ({trend_note})")
+        osc1.append(f"ADX {round(res['adx'], 1)}")
     if res["rsi"] is not None:
-        ind_line.append(f"RSI {round(res['rsi'], 1)}")
+        osc1.append(f"RSI {round(res['rsi'], 1)}")
     if res["stoch_rsi_k"] is not None:
-        ind_line.append(f"StochRSI {round(res['stoch_rsi_k'], 1)}")
-    if ind_line:
-        lines.append("⚡ " + " | ".join(ind_line))
+        osc1.append(f"StochRSI {round(res['stoch_rsi_k'], 1)}")
+    if osc1:
+        lines.append("• " + " | ".join(osc1))
 
-    ind_line2 = []
+    osc2 = []
     if res["stoch_k"] is not None and res["stoch_d"] is not None:
-        ind_line2.append(f"Stoch {round(res['stoch_k'], 1)}/{round(res['stoch_d'], 1)}")
+        osc2.append(f"Stoch {round(res['stoch_k'], 1)}/{round(res['stoch_d'], 1)}")
     if res["cci20"] is not None:
-        ind_line2.append(f"CCI20 {round(res['cci20'], 1)}")
+        osc2.append(f"CCI20 {round(res['cci20'], 1)}")
     if res["will_r"] is not None:
-        ind_line2.append(f"%R {round(res['will_r'], 1)}")
+        osc2.append(f"%R {round(res['will_r'], 1)}")
     if res["mom"] is not None:
-        ind_line2.append(f"Mom {round(res['mom'], 3)}")
+        osc2.append(f"Mom {round(res['mom'], 3)}")
     if res["mfi"] is not None:
-        ind_line2.append(f"MFI {round(res['mfi'], 1)}")
-    if ind_line2:
-        lines.append("🌡 " + " | ".join(ind_line2))
+        osc2.append(f"MFI {round(res['mfi'], 1)}")
+    if osc2:
+        lines.append("• " + " | ".join(osc2))
 
-    # Волатильность и полосы
     vol_line = []
     if res["atr"] is not None:
         atr_txt = f"ATR {round(res['atr'], 5)}"
@@ -1120,9 +1462,8 @@ def format_analysis(res):
     if res["vol_d"] is not None:
         vol_line.append(f"Vol.D {round(res['vol_d'], 2)}")
     if vol_line:
-        lines.append("📏 " + " | ".join(vol_line))
+        lines.append("• Волатильность: " + " | ".join(vol_line))
 
-    # Средние и Ichimoku
     ma_parts = []
     for label, key in (
         ("EMA20", "ema20"), ("EMA50", "ema50"), ("EMA100", "ema100"), ("EMA200", "ema200"),
@@ -1132,49 +1473,32 @@ def format_analysis(res):
         if val is not None:
             ma_parts.append(f"{label} {round(val, 5)}")
     if ma_parts:
-        lines.append("📈 " + " | ".join(ma_parts[:5]))
-        if len(ma_parts) > 5:
-            lines.append("📈 " + " | ".join(ma_parts[5:]))
+        lines.append("• Средние: " + " | ".join(ma_parts[:4]))
+        if len(ma_parts) > 4:
+            lines.append("• Средние (продолж.): " + " | ".join(ma_parts[4:]))
 
-    # Уровни
-    if res["resistance"] is not None or res["support"] is not None:
-        res_str = (
-            f"{round(res['resistance'], 5)} ({res['resistance_src']})"
-            if res["resistance"] is not None else "н/д"
-        )
-        sup_str = (
-            f"{round(res['support'], 5)} ({res['support_src']})"
-            if res["support"] is not None else "н/д"
-        )
-        lines.append(f"🚧 Сопротивление: {res_str} | Поддержка: {sup_str}")
-
-    # Volume Profile proxy
     vp_parts = []
     if res["poc_proxy"] is not None:
         vp_parts.append(f"POC-прокси {round(res['poc_proxy'], 5)}")
     if res["va_low"] is not None and res["va_high"] is not None:
-        vp_parts.append(f"Value Area {round(res['va_low'], 5)}–{round(res['va_high'], 5)}")
+        vp_parts.append(f"VA {round(res['va_low'], 5)}–{round(res['va_high'], 5)}")
     if vp_parts:
-        lines.append("📊 Объёмный профиль (прокси): " + " | ".join(vp_parts))
-
-    if res["tp"] is not None and res["sl"] is not None:
-        lines.append(f"🎯 Ориентир по ATR: цель ~{round(res['tp'], 5)}, стоп ~{round(res['sl'], 5)}")
+        lines.append("• Объёмный профиль (прокси): " + " | ".join(vp_parts))
 
     if res["microstructure"]:
-        lines.append("🔬 Микроструктура: " + "; ".join(res["microstructure"]))
+        lines.append("• Микроструктура: " + "; ".join(res["microstructure"]))
 
-    lines.append(f"🕒 Горизонт: ориентировочно {HORIZON_MAP.get(tf, '1–4 часа')}")
-    lines.append(f"🌍 Сессия (UTC): {get_session_note()}")
-
-    if res["confirmations"]:
-        lines.append("✅ Подтверждения: " + "; ".join(res["confirmations"][:4]))
-
-    if res["macro_lines"]:
-        lines.append("")
-        lines.extend(res["macro_lines"])
-
-    if res["warnings"]:
-        lines.append("⚠️ Замечания: " + "; ".join(res["warnings"][:5]))
+    ohlcv = []
+    if res["open"] is not None and res["high"] is not None and res["low"] is not None:
+        ohlcv.append(
+            f"O/H/L {round(res['open'], 5)}/{round(res['high'], 5)}/{round(res['low'], 5)}"
+        )
+    if res["change_pct"] is not None:
+        ohlcv.append(f"Δ {round(res['change_pct'], 3)}%")
+    if res["volume"] is not None:
+        ohlcv.append(f"Vol {res['volume']}")
+    if ohlcv:
+        lines.append("• OHLCV: " + " | ".join(ohlcv))
 
     lines.append("\n🐱 Это технический анализ, а не финансовая рекомендация.")
     return "\n".join(lines)
@@ -1186,12 +1510,19 @@ def analyze_pair(symbol, timeframe=DEFAULT_TF):
     except Exception as e:
         return f"🙈 Не удалось получить анализ по {format_pair(sanitize_symbol(symbol))}: {e}"
     add_signal_to_log(
-        res["symbol"], res["tf"], res["verdict"], res["price"], res["tp"], res["sl"], res["confidence"]
+        res["symbol"],
+        res["tf"],
+        res["verdict"],
+        res["price"],
+        res["tp"],
+        res["sl"],
+        res["raw_confidence"],
+        res["confidence"],
     )
     return format_analysis(res)
 
 
-# ------------------ Фоновая проверка журнала ------------------
+# ------------------ Фоновая проверка исходов ------------------
 
 def journal_worker():
     while True:
@@ -1207,7 +1538,7 @@ def journal_worker():
                 if now - item["time"] < delay_sec:
                     continue
                 try:
-                    analysis = get_tv_handler(item["pair"], item["tf"]).get_analysis()
+                    analysis, _meta = fetch_tv_analysis(item["pair"], item["tf"])
                     cur = analysis.indicators.get("close")
                     if cur is None:
                         continue
@@ -1216,6 +1547,7 @@ def journal_worker():
                     tp, sl = item.get("tp"), item.get("sl")
                     item["exit_price"] = cur
                     item["checked"] = True
+                    item["checked_at"] = now
                     changed = True
                     if verdict == "BUY":
                         if tp and cur >= tp:
@@ -1265,28 +1597,42 @@ def main_keyboard():
     return InlineKeyboardMarkup(rows)
 
 
-# ------------------ Новые команды: Календарь / Сила валют / OI+COT ------------------
+# ------------------ Команды ------------------
 
 def news_command(update, context):
     events = fetch_calendar_events()
     if not events:
         update.effective_message.reply_text(
-            "📰 Не удалось загрузить экономический календарь сейчас (или на этой неделе нет событий высокой важности).",
+            "📰 Не удалось загрузить экономический календарь сейчас.",
             reply_markup=main_keyboard(),
         )
         return
     now = datetime.now(timezone.utc)
-    lines = ["📰 Ближайшие важные события (High impact):"]
-    for ev in events[:12]:
+    lines = ["📰 Важные события (High / Medium impact):"]
+    count = 0
+    for ev in events:
         diff_min = int((ev["datetime"] - now).total_seconds() / 60)
+        if diff_min < -180:
+            continue
         if diff_min >= 0:
-            when = f"через {diff_min // 60}ч {diff_min % 60}м"
+            when = f"через {diff_min // 60}ч {diff_min % 60}м" if diff_min >= 60 else f"через {diff_min} мин"
         else:
             when = f"{abs(diff_min)} мин назад"
         fc = ev.get("forecast", "")
+        ac = ev.get("actual", "")
         pv = ev.get("previous", "")
-        extra = f" (прогноз {fc}, пред. {pv})" if (fc or pv) else ""
-        lines.append(f"• {ev['country']} — {ev['title']} [{when}]{extra}")
+        extra_parts = []
+        if ac:
+            extra_parts.append(f"факт {ac}")
+        if fc:
+            extra_parts.append(f"прогноз {fc}")
+        if pv:
+            extra_parts.append(f"пред. {pv}")
+        extra = f" ({', '.join(extra_parts)})" if extra_parts else ""
+        lines.append(f"• {ev['country']} [{ev['impact']}] — {ev['title']} [{when}]{extra}")
+        count += 1
+        if count >= 12:
+            break
     update.effective_message.reply_text("\n".join(lines), reply_markup=main_keyboard())
 
 
@@ -1316,7 +1662,11 @@ def macro_command(update, context):
     for sym in ("BTCUSDT", "ETHUSDT", "SOLUSDT"):
         info = fetch_crypto_oi_funding(sym)
         if info and not info.get("error"):
-            oi_txt = f"OI ~{int(info['oi_usd']):,}$" if info.get("oi_usd") else f"OI {int(info['oi'])}"
+            oi_txt = (
+                f"OI ~{int(info['oi_usd']):,}$"
+                if info.get("oi_usd")
+                else f"OI {int(info['oi'])}"
+            )
             fr = info.get("funding")
             fr_txt = f", funding {round(fr * 100, 3)}%" if fr is not None else ""
             oi_lines.append(f"• {format_pair(sym)}: {oi_txt}{fr_txt} ({info['source']})")
@@ -1340,18 +1690,17 @@ def macro_command(update, context):
     update.effective_message.reply_text("\n".join(lines), reply_markup=main_keyboard())
 
 
-# ------------------ Команды Telegram ------------------
-
 def start_command(update, context):
     context.chat_data["tf"] = DEFAULT_TF
     text = (
         "Привет-привет! 👋 Я твой карманный теханалитик 🐾\n\n"
+        "Работаю только с реальными рынками (без OTC).\n\n"
         "Что умею:\n"
         "• /menu — кнопки с парами (EUR/USD, XAU/USD, BTC/USDT и др.)\n"
-        "• /signal EUR/USD 15m — полный разбор пары\n"
+        "• /signal EUR/USD 15m — разбор пары с калиброванной уверенностью\n"
         "• /scan — выбрать лучшую пару среди всех\n"
-        "• /stats — статистика сбывшихся сигналов\n"
-        "• /news — экономический календарь\n"
+        "• /stats — статистика, винрейт, Brier Score и калибровка\n"
+        "• /news — экономический календарь (факт vs прогноз)\n"
         "• /strength — сила валют\n"
         "• /macro — OI / Funding / COT\n\n"
         "Таймфреймы: 1m, 5m, 15m, 30m, 1h, 2h, 4h, 1d\n"
@@ -1377,8 +1726,13 @@ def signal_command(update, context):
         )
         return
     symbol = sanitize_symbol(context.args[0])
+    if is_otc_symbol(symbol):
+        update.effective_message.reply_text(
+            "🚫 OTC-пары отключены. Используй реальные: EUR/USD, GBP/USD, XAU/USD, BTC/USDT и т.д."
+        )
+        return
     tf = context.args[1].lower() if len(context.args) > 1 else context.chat_data.get("tf", DEFAULT_TF)
-    update.effective_message.reply_text(f"🔮 Шаманю по {format_pair(symbol)} ({tf})...")
+    update.effective_message.reply_text(f"🔮 Шаманю по {format_pair(symbol)} ({tf}) на реальных данных...")
     msg = analyze_pair(symbol, tf)
     update.effective_message.reply_text(msg)
 
@@ -1386,14 +1740,14 @@ def signal_command(update, context):
 def scan_command(update, context):
     tf = context.chat_data.get("tf", DEFAULT_TF)
     update.effective_message.reply_text(
-        f"🎲 Кидаю кубик удачи и сканирую {len(WATCHLIST)} пар на {tf}..."
+        f"🎲 Кидаю кубик удачи и сканирую {len(WATCHLIST)} пар на {tf} (реальные рынки)..."
     )
     send_fun_animation(context, update.effective_chat.id)
 
     prelim = []
     for p in WATCHLIST:
         try:
-            analysis = get_tv_handler(p, tf).get_analysis()
+            analysis, _meta = fetch_tv_analysis(p, tf)
             s = analysis.summary
             buy_c, sell_c = s.get("BUY", 0), s.get("SELL", 0)
             neut_c = s.get("NEUTRAL", 0)
@@ -1405,7 +1759,7 @@ def scan_command(update, context):
             prelim.append((p, conf, rec))
         except Exception:
             continue
-        time.sleep(0.15)
+        time.sleep(0.08)
 
     if not prelim:
         update.effective_message.reply_text("🙈 Не удалось получить котировки. Попробуйте позже.")
@@ -1421,7 +1775,7 @@ def scan_command(update, context):
             results.append(res)
         except Exception:
             continue
-        time.sleep(0.15)
+        time.sleep(0.08)
 
     if not results:
         update.effective_message.reply_text("🙈 Не удалось завершить глубокий анализ. Попробуйте позже.")
@@ -1432,7 +1786,14 @@ def scan_command(update, context):
 
     if best["verdict"] in ("BUY", "SELL") and best["score"] >= 45:
         add_signal_to_log(
-            best["symbol"], best["tf"], best["verdict"], best["price"], best["tp"], best["sl"], best["confidence"]
+            best["symbol"],
+            best["tf"],
+            best["verdict"],
+            best["price"],
+            best["tp"],
+            best["sl"],
+            best["raw_confidence"],
+            best["confidence"],
         )
 
     lines = [
@@ -1442,43 +1803,72 @@ def scan_command(update, context):
         format_analysis(best),
         f"\n⭐ Оценка качества сетапа: {best['score']}/100",
     ]
-
     if len(results) > 1:
         lines.append("\n📋 Ближайшие альтернативы:")
         for r in results[1:4]:
             lines.append(
-                f"• {format_pair(r['symbol'])} ({r['verdict']}, уверенность {r['confidence']}%, качество {r['score']}/100)"
+                f"• {format_pair(r['symbol'])} ({r['verdict']}, увер. {r['confidence']}%, качество {r['score']}/100)"
             )
     lines.append("\n💡 Для подробностей жми /menu и выбери пару.")
     update.effective_message.reply_text("\n".join(lines))
 
 
 def stats_command(update, context):
-    data = [x for x in load_log() if x.get("checked")]
-    if not data:
-        update.effective_message.reply_text(
-            "📊 Пока нет завершённых сигналов для статистики.\n"
-            "Я проверяю их автоматически через время после выдачи."
+    log = load_log()
+    cal = compute_calibration()
+    checked_count = cal["total"]
+    unchecked = [x for x in log if not x.get("checked")]
+
+    lines = ["📈 Статистика и калибровка сигналов:"]
+    if checked_count == 0:
+        lines.append("Пока нет завершённых сигналов для оценки точности.")
+        lines.append(
+            f"В журнале ожидают проверки: {len(unchecked)} сигнал(ов). "
+            "Исход проверяется автоматически по истечении горизонта / TP / SL."
         )
+        update.effective_message.reply_text("\n".join(lines))
         return
-    wins = sum(1 for x in data if x.get("outcome") == "WIN")
-    losses = sum(1 for x in data if x.get("outcome") == "LOSS")
-    total = wins + losses
-    wr = round(wins / total * 100, 1) if total else 0
-    lines = [
-        f"📈 Твоя статистика (проверено: {total})",
-        f"🎯 Винрейт: {wr}% ({wins} WIN / {losses} LOSS)",
-    ]
+
+    lines.append(
+        f"• Проверено: {checked_count} | WIN: {cal['wins']} | LOSS: {cal['losses']} | Винрейт: {cal['winrate']}%"
+    )
+    brier = cal["brier"]
+    if brier < 0.20:
+        b_interp = "отлично (прогнозы лучше случайных и хорошо откалиброваны)"
+    elif brier <= 0.25:
+        b_interp = "нормально (около базового уровня 50/50 с уклоном)"
+    else:
+        b_interp = "много шума / уверенность завышается (Brier > 0.25)"
+    lines.append(f"• Brier Score: {brier} — {b_interp}")
+
+    lines.append("\n🎯 Калибровка по корзинам уверенности:")
+    lines.append("(сырая уверенность → фактический винрейт)")
+    for b in cal["bins"]:
+        if b["n"] == 0:
+            lines.append(f"• {b['lo']}-{b['hi']}%: нет данных")
+        else:
+            emp_txt = f"{round(b['emp'] * 100, 1)}%"
+            pred_txt = f"{round(b['avg_pred'] * 100, 1)}%"
+            lines.append(
+                f"• {b['lo']}-{b['hi']}%: n={b['n']} | предсказано ~{pred_txt} | факт {emp_txt} "
+                f"(WIN {b['wins']}/{b['n']})"
+            )
+
+    # Разбивка по парам
+    checked = [x for x in log if x.get("checked") and x.get("outcome") in ("WIN", "LOSS")]
     by_pair = {}
-    for x in data:
+    for x in checked:
         p = x["pair"]
         by_pair.setdefault(p, [0, 0])
         if x["outcome"] == "WIN":
             by_pair[p][0] += 1
         else:
             by_pair[p][1] += 1
-    for p, (w, l) in sorted(by_pair.items(), key=lambda i: -(i[1][0] + i[1][1]))[:8]:
-        lines.append(f"• {format_pair(p)}: {w} WIN / {l} LOSS")
+    if by_pair:
+        lines.append("\n📊 По парам:")
+        for p, (w, l) in sorted(by_pair.items(), key=lambda i: -(i[1][0] + i[1][1]))[:8]:
+            lines.append(f"• {format_pair(p)}: {w} WIN / {l} LOSS")
+
     update.effective_message.reply_text("\n".join(lines))
 
 
@@ -1500,7 +1890,7 @@ def button_callback(update, context):
         pair = data.split("|", 1)[1]
         tf = context.chat_data.get("tf", DEFAULT_TF)
         pair_str = format_pair(pair)
-        query.message.reply_text(f"⏳ Считаю {pair_str} ({tf})...")
+        query.message.reply_text(f"⏳ Считаю {pair_str} ({tf}) на реальных данных...")
         send_fun_animation(context, query.message.chat_id)
         try:
             msg = analyze_pair(pair, tf)
@@ -1549,4 +1939,4 @@ def start_command_bot():
     dp.add_handler(CallbackQueryHandler(button_callback))
 
     updater.start_polling()
-    print("[OK] Полный бот со всеми данными слушает команды в Telegram")
+    print("[OK] Бот с реальными данными и калибровкой слушает команды в Telegram")
