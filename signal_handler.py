@@ -32,6 +32,7 @@ WATCHLIST = [
 ]
 
 TF_BUTTONS = ["5m", "15m", "1h", "4h"]
+
 HORIZON_MAP = {
     "1m": "5–20 минут",
     "5m": "20–60 минут",
@@ -42,6 +43,7 @@ HORIZON_MAP = {
     "4h": "1–3 дня",
     "1d": "3–10 дней",
 }
+
 CHECK_DELAY_MIN = {
     "1m": 15,
     "5m": 30,
@@ -69,7 +71,6 @@ def get_tv_handler(symbol, timeframe):
             exchange="BINANCE",
             interval=INTERVAL_MAP[timeframe],
         )
-    # Форекс и металлы
     for exchange in ("FX_IDC", "OANDA"):
         try:
             h = TA_Handler(
@@ -97,7 +98,9 @@ def get_higher_tfs(tf):
         return ["1h", "4h"]
     if tf in ("1h", "2h"):
         return ["4h", "1d"]
-    return ["1d", "1W" if False else "1d"]
+    if tf == "4h":
+        return ["1d"]
+    return []
 
 
 def get_session_note():
@@ -174,7 +177,6 @@ def analyze_pair(symbol, timeframe=DEFAULT_TF):
     adx = ind.get("ADX")
     atr = ind.get("ATR")
 
-    # Контекст старших ТФ
     mtf_parts = []
     mtf_score = 0
     for htf in get_higher_tfs(timeframe):
@@ -192,29 +194,26 @@ def analyze_pair(symbol, timeframe=DEFAULT_TF):
         except Exception:
             mtf_parts.append(f"{htf.upper()} н/д")
 
-    # Базовая уверенность
     consensus = (buy_cnt - sell_cnt) / total_votes * 100.0
     confidence = abs(consensus) * 0.75 + (15 if ("STRONG" in rec) else 5) + mtf_score
 
-    # Фильтры ADX / RSI
     warnings = []
     if adx is not None:
         if adx < 18:
             confidence -= 15
-            warnings.append(f"ADX {round(adx,1)} — слабый тренд / флэт")
+            warnings.append(f"ADX {round(adx, 1)} — слабый тренд / флэт")
         elif adx >= 25 and ("BUY" in rec or "SELL" in rec):
             confidence += 8
     if rsi is not None:
         if "BUY" in rec and rsi > 70:
             confidence -= 10
-            warnings.append(f"RSI {round(rsi,1)} — перекупленность")
+            warnings.append(f"RSI {round(rsi, 1)} — перекупленность")
         if "SELL" in rec and rsi < 30:
             confidence -= 10
-            warnings.append(f"RSI {round(rsi,1)} — перепроданность")
+            warnings.append(f"RSI {round(rsi, 1)} — перепроданность")
 
     confidence = int(max(5, min(95, round(confidence))))
 
-    # Итоговый вердикт
     if "BUY" in rec and confidence >= 25:
         verdict = "BUY"
         conf_label = "Сильный" if confidence >= 70 else ("Умеренный" if confidence >= 45 else "Спекулятивный")
@@ -228,7 +227,6 @@ def analyze_pair(symbol, timeframe=DEFAULT_TF):
         confidence = min(confidence, 35)
         direction_text = "➖ Неопределённость / боковик (Ждать)"
 
-    # Уровни из Pivot Points
     pivots = {}
     for key, label in (
         ("Pivot.M.Classic.Middle", "Pivot"),
@@ -251,10 +249,8 @@ def analyze_pair(symbol, timeframe=DEFAULT_TF):
         if sup_candidates:
             support = max(sup_candidates)
 
-    # EMA как запасные/дополнительные ориентиры
-    ema20, ema50, ema200 = ind.get("EMA20"), ind.get("EMA50"), ind.get("EMA200")
+    ema20, ema50 = ind.get("EMA20"), ind.get("EMA50")
 
-    # TP / SL по ATR
     tp = sl = None
     if price is not None and atr is not None and verdict in ("BUY", "SELL"):
         if verdict == "BUY":
@@ -281,13 +277,13 @@ def analyze_pair(symbol, timeframe=DEFAULT_TF):
         lines.append(f"ATR ({timeframe}): {round(atr, 5)}")
     if resistance is not None or support is not None:
         lines.append(
-            f"Ближайшие уровни: сопротивление {round(resistance,5) if resistance else 'н/д'} | "
-            f"поддержка {round(support,5) if support else 'н/д'}"
+            f"Ближайшие уровни: сопротивление {round(resistance, 5) if resistance else 'н/д'} | "
+            f"поддержка {round(support, 5) if support else 'н/д'}"
         )
     if ema20 is not None and ema50 is not None:
-        lines.append(f"EMA20: {round(ema20,5)} | EMA50: {round(ema50,5)}")
+        lines.append(f"EMA20: {round(ema20, 5)} | EMA50: {round(ema50, 5)}")
     if tp is not None and sl is not None:
-        lines.append(f"Ориентир по ATR: цель ~{round(tp,5)}, стоп ~{round(sl,5)}")
+        lines.append(f"Ориентир по ATR: цель ~{round(tp, 5)}, стоп ~{round(sl, 5)}")
     lines.append(f"Горизонт: ориентировочно {HORIZON_MAP.get(timeframe, '1–4 часа')}")
     lines.append(f"Сессия (UTC): {get_session_note()}")
     if warnings:
@@ -375,19 +371,19 @@ def start_command(update, context):
         "/stats — статистика сбывшихся сигналов\n\n"
         "Доступные таймфреймы: 1m, 5m, 15m, 30m, 1h, 2h, 4h, 1d"
     )
-    update.message.reply_text(text, reply_markup=main_keyboard())
+    update.effective_message.reply_text(text, reply_markup=main_keyboard())
 
 
 def menu_command(update, context):
-    update.message.reply_text(
-        "Выберите пару (сразу запустит анализ) или сначала таймфрейм:",
+    update.effective_message.reply_text(
+        "Выберите таймфрейм, затем пару для анализа:",
         reply_markup=main_keyboard(),
     )
 
 
 def signal_command(update, context):
     if not context.args:
-        update.message.reply_text(
+        update.effective_message.reply_text(
             "Укажи валютную пару. Пример: /signal EURUSD 15m",
             reply_markup=main_keyboard(),
         )
@@ -395,12 +391,12 @@ def signal_command(update, context):
     symbol = context.args[0].upper()
     tf = context.args[1].lower() if len(context.args) > 1 else context.chat_data.get("tf", DEFAULT_TF)
     msg = analyze_pair(symbol, tf)
-    update.message.reply_text(msg)
+    update.effective_message.reply_text(msg)
 
 
 def scan_command(update, context):
     tf = context.chat_data.get("tf", DEFAULT_TF)
-    update.message.reply_text(f"🔍 Сканирую {len(WATCHLIST)} пар на {tf}...")
+    update.effective_message.reply_text(f"🔍 Сканирую {len(WATCHLIST)} пар на {tf}...")
     results = []
     for p in WATCHLIST:
         try:
@@ -414,20 +410,20 @@ def scan_command(update, context):
         except Exception:
             continue
     if not results:
-        update.message.reply_text("Сильных сигналов сейчас не найдено (рынок в боковике).")
+        update.effective_message.reply_text("Сильных сигналов сейчас не найдено (рынок в боковике).")
         return
     results.sort(key=lambda x: x[2], reverse=True)
     lines = [f"🔍 Сильные сигналы ({tf}):"]
     for p, rec, conf in results[:7]:
         lines.append(f"• {p}: {rec} (~{conf}%)")
     lines.append("\nДля подробного разбора нажми /menu и выбери пару.")
-    update.message.reply_text("\n".join(lines))
+    update.effective_message.reply_text("\n".join(lines))
 
 
 def stats_command(update, context):
     data = [x for x in load_log() if x.get("checked")]
     if not data:
-        update.message.reply_text(
+        update.effective_message.reply_text(
             "Пока нет завершённых сигналов для статистики.\n"
             "Бот проверяет сигналы автоматически через время после выдачи."
         )
@@ -447,7 +443,7 @@ def stats_command(update, context):
             by_pair[p][1] += 1
     for p, (w, l) in sorted(by_pair.items(), key=lambda i: -(i[1][0] + i[1][1]))[:8]:
         lines.append(f"• {p}: {w} WIN / {l} LOSS")
-    update.message.reply_text("\n".join(lines))
+    update.effective_message.reply_text("\n".join(lines))
 
 
 def button_callback(update, context):
@@ -459,7 +455,7 @@ def button_callback(update, context):
         tf = data.split("|", 1)[1]
         context.chat_data["tf"] = tf
         query.edit_message_text(
-            f"Таймфрейм выбран: {tf}. Теперь нажми пару или отправь /signal EURUSD {tf}",
+            f"Таймфрейм выбран: {tf}. Нажми пару для анализа:",
             reply_markup=main_keyboard(),
         )
         return
@@ -467,8 +463,11 @@ def button_callback(update, context):
     if data.startswith("pair|"):
         pair = data.split("|", 1)[1]
         tf = context.chat_data.get("tf", DEFAULT_TF)
-        query.edit_message_text(f"⏳ Считаю {pair} ({tf})...")
-        msg = analyze_pair(pair, tf)
+        query.message.reply_text(f"⏳ Считаю {pair} ({tf})...")
+        try:
+            msg = analyze_pair(pair, tf)
+        except Exception as e:
+            msg = f"Не удалось получить анализ по {pair}: {e}"
         query.message.reply_text(msg, reply_markup=main_keyboard())
         return
 
@@ -488,7 +487,6 @@ def start_command_bot():
         print("[X] tg_token пуст, команды в Telegram отключены")
         return
 
-    # Фоновая проверка журнала
     threading.Thread(target=journal_worker, daemon=True).start()
 
     updater = Updater(token=config.tg_token, use_context=True)
