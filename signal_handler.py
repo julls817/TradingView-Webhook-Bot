@@ -12,7 +12,7 @@ import requests
 import config
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import CallbackQueryHandler, CommandHandler, Updater
-from tradingview_ta import Interval, TA_Handler
+from tradingview_ta import Interval, TA_Handler, get_multiple_analysis
 
 INTERVAL_MAP = {
     "1m": Interval.INTERVAL_1_MINUTE,
@@ -25,15 +25,13 @@ INTERVAL_MAP = {
     "1d": Interval.INTERVAL_1_DAY,
 }
 
+# Только выделенные 15 валютных пар (реальный форекс)
 PAIRS = [
     "EURUSD", "GBPUSD", "USDJPY",
     "AUDUSD", "USDCAD", "USDCHF",
-    "NZDUSD", "EURGBP", "EURJPY",
-    "GBPJPY", "AUDJPY", "CADJPY",
-    "CHFJPY", "EURCHF", "EURAUD",
+    "EURGBP", "EURJPY", "GBPJPY",
+    "AUDJPY", "EURCHF", "EURAUD",
     "EURCAD", "GBPAUD", "GBPCAD",
-    "NZDJPY", "XAUUSD", "XAGUSD",
-    "BTCUSDT", "ETHUSDT", "SOLUSDT",
 ]
 
 WATCHLIST = PAIRS[:]
@@ -70,17 +68,22 @@ CUSTOM_STICKER_ID = ""
 REAL_FOREX_EXCHANGES = ("FX_IDC", "OANDA", "FOREXCOM")
 REAL_CRYPTO_EXCHANGES = ("BINANCE",)
 
-# Кэш внешних запросов
+# Кэш внешних запросов (увеличен, чтобы не ловить 429)
 _CACHE = {}
 _CACHE_TTL = {
-    "calendar": 900,
-    "news": 600,
-    "strength": 600,
+    "calendar": 1200,
+    "news": 900,
+    "strength": 900,
     "cot": 3600,
     "oi": 300,
-    "corr": 600,
-    "tv": 60,
+    "corr": 900,
+    "tv": 240,          # 4 минуты
 }
+
+# Троттлинг запросов к TradingView
+_TV_LOCK = threading.Lock()
+_LAST_TV_CALL = [0.0]
+MIN_TV_INTERVAL = 1.2   # сек между запросами
 
 CURRENCY_SYMBOLS = ["EUR", "GBP", "USD", "JPY", "AUD", "CAD", "CHF", "NZD"]
 
@@ -125,7 +128,7 @@ INVERTED_METRICS = [
 ]
 
 
-# ------------------ Кэш и общие хелперы ------------------
+# ------------------ Кэш, троттлинг и хелперы ------------------
 
 def cache_get(key, ttl_key):
     item = _CACHE.get(key)
@@ -137,9 +140,26 @@ def cache_get(key, ttl_key):
     return val
 
 
+def cache_get_any(key):
+    """Вернуть кэш даже если он устарел (спасение при 429)."""
+    item = _CACHE.get(key)
+    if not item:
+        return None
+    return item[1]
+
+
 def cache_set(key, val):
     _CACHE[key] = (time.time(), val)
     return val
+
+
+def throttle_tv():
+    with _TV_LOCK:
+        now = time.time()
+        wait = MIN_TV_INTERVAL - (now - _LAST_TV_CALL[0])
+        if wait > 0:
+            time.sleep(wait)
+        _LAST_TV_CALL[0] = time.time()
 
 
 def sanitize_symbol(symbol):
@@ -154,8 +174,7 @@ def sanitize_symbol(symbol):
 
 
 def is_otc_symbol(symbol):
-    s = symbol.upper()
-    return "OTC" in s
+    return "OTC" in symbol.upper()
 
 
 def format_pair(symbol):
@@ -202,7 +221,7 @@ def get_session_note():
     hour = datetime.now(timezone.utc).hour
     wd = datetime.now(timezone.utc).weekday()
     if wd >= 5:
-        return "Выходные 🛌 (форекс/металлы закрыты, крипта 24/7)"
+        return "Выходные 🛌 (форекс закрыт, котировки могут быть неактуальны)"
     if 0 <= hour < 7:
         return "Азия 🌙 (по мажорам часто тихо)"
     if 7 <= hour < 12:
@@ -216,15 +235,22 @@ def get_session_note():
 
 # ------------------ Реальные данные TradingView (без OTC) ------------------
 
-def fetch_tv_analysis(symbol, timeframe):
+def _extract_exchange_from_key(key):
+    if ":" in key:
+        return key.split(":", 1)[0]
+    return "FX_IDC"
+
+
+def fetch_tv_analysis(symbol, timeframe, force=False):
     sym = sanitize_symbol(symbol)
     if is_otc_symbol(sym):
         raise ValueError("OTC-пары отключены: бот работает только с реальными рынками")
 
     cache_key = f"tv_{sym}_{timeframe}"
-    cached = cache_get(cache_key, "tv")
-    if cached is not None:
-        return cached
+    if not force:
+        cached = cache_get(cache_key, "tv")
+        if cached is not None:
+            return cached
 
     candidates = []
     if is_crypto(sym):
@@ -242,35 +268,107 @@ def fetch_tv_analysis(symbol, timeframe):
             candidates.append(("forex", ex))
 
     last_err = None
-    for screener, exchange in candidates:
-        if "OTC" in exchange.upper():
-            continue
-        try:
-            h = TA_Handler(
-                symbol=sym,
-                screener=screener,
-                exchange=exchange,
-                interval=INTERVAL_MAP[timeframe],
-            )
-            analysis = h.get_analysis()
-            ex_name = str(getattr(analysis, "exchange", exchange) or exchange)
-            sym_name = str(getattr(analysis, "symbol", sym) or sym)
-            if "OTC" in ex_name.upper() or "OTC" in sym_name.upper():
+    for attempt in range(2):
+        for screener, exchange in candidates:
+            if "OTC" in exchange.upper():
                 continue
-            meta = {
-                "exchange": ex_name,
-                "screener": str(getattr(analysis, "screener", screener) or screener),
-                "symbol": sym_name,
-                "is_otc": False,
-            }
-            return cache_set(cache_key, (analysis, meta))
-        except Exception as e:
-            last_err = e
-            continue
+            try:
+                throttle_tv()
+                h = TA_Handler(
+                    symbol=sym,
+                    screener=screener,
+                    exchange=exchange,
+                    interval=INTERVAL_MAP[timeframe],
+                )
+                analysis = h.get_analysis()
+                ex_name = str(getattr(analysis, "exchange", exchange) or exchange)
+                sym_name = str(getattr(analysis, "symbol", sym) or sym)
+                if "OTC" in ex_name.upper() or "OTC" in sym_name.upper():
+                    continue
+                meta = {
+                    "exchange": ex_name,
+                    "screener": str(getattr(analysis, "screener", screener) or screener),
+                    "symbol": sym_name,
+                    "is_otc": False,
+                }
+                return cache_set(cache_key, (analysis, meta))
+            except Exception as e:
+                last_err = e
+                msg = str(e)
+                if "429" in msg:
+                    # Ждём и пробуем ещё раз
+                    time.sleep(4)
+                    break
+                continue
+        else:
+            break
+
+    # Если 429 или сбой — отдаём устаревший кэш, если он есть
+    stale = cache_get_any(cache_key)
+    if stale is not None:
+        return stale
 
     raise ValueError(
         f"Нет реальных данных по {format_pair(sym)} ({timeframe}). Причина: {last_err}"
     )
+
+
+def fetch_multiple_tv(symbols, timeframe):
+    """Пакетный запрос сразу по нескольким парам (сильно снижает риск 429)."""
+    if timeframe not in INTERVAL_MAP:
+        raise ValueError(f"Неверный таймфрейм: {timeframe}")
+
+    result = {}
+    to_fetch = []
+    for raw in symbols:
+        s = sanitize_symbol(raw)
+        if is_otc_symbol(s):
+            continue
+        cached = cache_get(f"tv_{s}_{timeframe}", "tv")
+        if cached is not None:
+            result[s] = cached
+        else:
+            to_fetch.append(s)
+
+    if not to_fetch:
+        return result
+
+    # Пакетно запрашиваем форекс через FX_IDC
+    forex_syms = [s for s in to_fetch if not is_crypto(s) and s not in ("XAUUSD", "XAGUSD")]
+    if forex_syms:
+        try:
+            throttle_tv()
+            tv_symbols = [f"FX_IDC:{s}" for s in forex_syms]
+            data = get_multiple_analysis(
+                screener="forex",
+                interval=INTERVAL_MAP[timeframe],
+                symbols=tv_symbols,
+            )
+            for s in list(forex_syms):
+                key = f"FX_IDC:{s}"
+                analysis = data.get(key)
+                if analysis is not None:
+                    ex = _extract_exchange_from_key(key)
+                    meta = {
+                        "exchange": ex,
+                        "screener": "forex",
+                        "symbol": s,
+                        "is_otc": False,
+                    }
+                    cache_set(f"tv_{s}_{timeframe}", (analysis, meta))
+                    result[s] = (analysis, meta)
+                    to_fetch.remove(s)
+        except Exception as e:
+            print("[!] batch TV error:", e)
+
+    # Оставшиеся (крипта/металлы или не ответившие) — по одному с паузой
+    for s in list(to_fetch):
+        try:
+            result[s] = fetch_tv_analysis(s, timeframe)
+        except Exception as e:
+            print(f"[!] individual TV error {s}: {e}")
+
+    return result
 
 
 def get_higher_tfs(tf):
@@ -285,7 +383,7 @@ def get_higher_tfs(tf):
     return []
 
 
-# ------------------ Экономический календарь и сюрпризы ------------------
+# ------------------ Экономический календарь ------------------
 
 def parse_econ_number(val):
     if val is None:
@@ -374,11 +472,9 @@ def evaluate_events_for_pair(symbol, hours_ahead=24):
         if country not in relevant and country not in ("ALL", "USD"):
             continue
 
-        # Предстоящие события
         if 0 <= diff_min <= hours_ahead * 60 and ev["impact"] == "high":
             upcoming.append(ev)
 
-        # Только что вышедшие события (от -180 до +10 мин)
         actual_num = parse_econ_number(ev.get("actual"))
         forecast_num = parse_econ_number(ev.get("forecast"))
         if -180 <= diff_min <= 10 and actual_num is not None and forecast_num is not None:
@@ -391,13 +487,11 @@ def evaluate_events_for_pair(symbol, hours_ahead=24):
             if better or worse:
                 sign = 1 if better else -1
                 impact_weight = 2 if ev["impact"] == "high" else 1
-                # Для базовой валюты улучшение = плюс к паре, для котируемой — минус
                 if country == base:
                     bias_score += sign * impact_weight
                 elif country == quote:
                     bias_score -= sign * impact_weight
                 elif country == "USD" and base in ("XAU", "XAG"):
-                    # Сильный доллар обычно давит на золото/серебро
                     bias_score -= sign * impact_weight
 
                 verdict_word = "лучше прогноза 🟢" if better else "хуже прогноза 🔴"
@@ -430,7 +524,7 @@ def evaluate_events_for_pair(symbol, hours_ahead=24):
     }
 
 
-# ------------------ Новостной сентимент (RSS + hawkish/dovish) ------------------
+# ------------------ Новостной сентимент ------------------
 
 def analyze_news_sentiment(symbol):
     sym = sanitize_symbol(symbol)
@@ -470,7 +564,6 @@ def analyze_news_sentiment(symbol):
         if len(headlines) >= 8:
             break
 
-    # убираем дубли
     seen = set()
     uniq = []
     for h in headlines:
@@ -535,7 +628,7 @@ def analyze_news_sentiment(symbol):
     return cache_set(cache_key, res)
 
 
-# ------------------ Сила валют ------------------
+# ------------------ Сила валют (через пакетный запрос) ------------------
 
 def compute_currency_strength(timeframe="1h"):
     cached = cache_get(f"strength_{timeframe}", "strength")
@@ -544,34 +637,30 @@ def compute_currency_strength(timeframe="1h"):
 
     scores = {c: 0.0 for c in CURRENCY_SYMBOLS}
     counts = {c: 0 for c in CURRENCY_SYMBOLS}
-    pairs_for_strength = [
-        "EURUSD", "GBPUSD", "USDJPY", "AUDUSD", "USDCAD", "USDCHF", "NZDUSD",
-        "EURGBP", "EURJPY", "GBPJPY", "AUDJPY", "CADJPY", "CHFJPY", "NZDJPY",
-        "EURCHF", "EURAUD", "EURCAD", "GBPAUD", "GBPCAD",
-    ]
+    pairs_for_strength = PAIRS[:]  # используем только наши 15 пар
 
+    batch = fetch_multiple_tv(pairs_for_strength, timeframe)
     for p in pairs_for_strength:
         base, quote = split_pair_currencies(p)
         if base not in scores or quote not in scores:
             continue
-        try:
-            analysis, _meta = fetch_tv_analysis(p, timeframe)
-            s = analysis.summary
-            buy_c = s.get("BUY", 0)
-            sell_c = s.get("SELL", 0)
-            neut_c = s.get("NEUTRAL", 0)
-            total = max(buy_c + sell_c + neut_c, 1)
-            rec = s.get("RECOMMENDATION", "NEUTRAL")
-            val = (buy_c - sell_c) / total * 100.0
-            if "STRONG" in rec:
-                val *= 1.2
-            scores[base] += val
-            scores[quote] -= val
-            counts[base] += 1
-            counts[quote] += 1
-        except Exception:
+        item = batch.get(p)
+        if not item:
             continue
-        time.sleep(0.08)
+        analysis, _meta = item
+        s = analysis.summary
+        buy_c = s.get("BUY", 0)
+        sell_c = s.get("SELL", 0)
+        neut_c = s.get("NEUTRAL", 0)
+        total = max(buy_c + sell_c + neut_c, 1)
+        rec = s.get("RECOMMENDATION", "NEUTRAL")
+        val = (buy_c - sell_c) / total * 100.0
+        if "STRONG" in rec:
+            val *= 1.2
+        scores[base] += val
+        scores[quote] -= val
+        counts[base] += 1
+        counts[quote] += 1
 
     result = []
     for c in CURRENCY_SYMBOLS:
@@ -581,7 +670,7 @@ def compute_currency_strength(timeframe="1h"):
     return cache_set(f"strength_{timeframe}", result)
 
 
-# ------------------ Корреляция (прокси по ТФ) ------------------
+# ------------------ Корреляция ------------------
 
 def pearson_corr(xs, ys):
     n = min(len(xs), len(ys))
@@ -598,31 +687,30 @@ def pearson_corr(xs, ys):
     return num / (denx * deny)
 
 
-def get_tf_changes(symbol):
-    tfs = ["15m", "30m", "1h", "2h", "4h", "1d"]
-    vals = []
-    for tf in tfs:
-        try:
-            analysis, _meta = fetch_tv_analysis(symbol, tf)
-            ch = analysis.indicators.get("change")
-            vals.append(float(ch) if ch is not None else 0.0)
-        except Exception:
-            vals.append(0.0)
-    return vals
-
-
 def estimate_correlation(symbol1, symbol2):
     key = f"corr_{symbol1}_{symbol2}"
     cached = cache_get(key, "corr")
     if cached is not None:
         return cached
-    c1 = get_tf_changes(symbol1)
-    c2 = get_tf_changes(symbol2)
-    r = round(pearson_corr(c1, c2), 2)
+
+    tfs = ["15m", "1h", "4h", "1d"]
+    changes1 = []
+    changes2 = []
+    for tf in tfs:
+        batch = fetch_multiple_tv([symbol1, symbol2], tf)
+        for sym, arr in ((symbol1, changes1), (symbol2, changes2)):
+            item = batch.get(sym)
+            if item:
+                ch = item[0].indicators.get("change")
+                arr.append(float(ch) if ch is not None else 0.0)
+            else:
+                arr.append(0.0)
+
+    r = round(pearson_corr(changes1, changes2), 2)
     return cache_set(key, r)
 
 
-# ------------------ OI + Funding для крипты ------------------
+# ------------------ OI + Funding (для крипты, если добавишь вручную) ------------------
 
 def fetch_crypto_oi_funding(symbol):
     sym = sanitize_symbol(symbol).upper()
@@ -726,7 +814,7 @@ def get_pair_cot(symbol):
     return parts
 
 
-# ------------------ Журнал и честная калибровка ------------------
+# ------------------ Журнал и калибровка ------------------
 
 def load_log():
     if not os.path.exists(LOG_FILE):
@@ -891,10 +979,16 @@ def market_mood_phrase(score, verdict):
     return "😴 Рынок сейчас вялый (боковик/затишье). Лучше подождать."
 
 
-def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=True):
+def evaluate_pair(
+    symbol,
+    timeframe=DEFAULT_TF,
+    include_mtf=True,
+    include_macro=True,
+    light_mtf=False,
+):
     symbol = sanitize_symbol(symbol)
     if is_otc_symbol(symbol):
-        raise ValueError("OTC-пары не анализируются: выбери реальную пару (EUR/USD, XAU/USD и т.д.)")
+        raise ValueError("OTC-пары не анализируются: выбери реальную пару")
     if timeframe not in INTERVAL_MAP:
         raise ValueError(f"Неверный таймфрейм. Доступно: {', '.join(INTERVAL_MAP.keys())}")
 
@@ -954,7 +1048,10 @@ def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=
     mtf_score = 0
     mtf_conflict = False
     if include_mtf:
-        for htf in get_higher_tfs(timeframe):
+        higher = get_higher_tfs(timeframe)
+        if light_mtf:
+            higher = higher[:1]
+        for htf in higher:
             if htf not in INTERVAL_MAP:
                 continue
             try:
@@ -1074,11 +1171,9 @@ def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=
 
     raw_confidence = int(max(5, min(95, round(raw_confidence))))
 
-    # Калибровка по реальной истории
     cal = compute_calibration()
     calibrated_confidence, calibration_note = apply_calibration(raw_confidence, cal)
 
-    # Итоговый вердикт использует калиброванную уверенность, чтобы не завышать
     if "BUY" in rec and calibrated_confidence >= 25:
         verdict = "BUY"
         conf_label = (
@@ -1098,7 +1193,6 @@ def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=
         calibrated_confidence = min(calibrated_confidence, 35)
         direction_text = "😴 Неопределённость / боковик (Ждать)"
 
-    # Pivot Points (Classic, Fibonacci, Camarilla, Woodie)
     pivots = {}
     for prefix, label_prefix in (
         ("Pivot.M.Classic", "C"),
@@ -1141,7 +1235,6 @@ def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=
             tp = price - 1.5 * atr
             sl = price + 1.0 * atr
 
-    # Оценка качества (использует калиброванную уверенность)
     score = calibrated_confidence
     if verdict == "NEUTRAL":
         score -= 30
@@ -1162,7 +1255,6 @@ def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=
             score -= 12
             warnings.append("Ближайшая поддержка близко к цели")
 
-    # Макро/новости/календарь
     macro_lines = []
     news_info = None
     events_info = None
@@ -1199,10 +1291,8 @@ def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=
         except Exception as e:
             print("[!] cot error:", e)
 
-        # Учитываем новостной сюрприз в оценке (без фанатизма)
         if events_info and events_info.get("bias_score"):
             bias = events_info["bias_score"]
-            # bias > 0 — в пользу базовой валюты (для пары)
             if verdict == "BUY" and bias > 0:
                 score += min(8, bias * 3)
                 confirmations.append("Свежие макро-данные в пользу роста пары")
@@ -1233,7 +1323,6 @@ def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=
             elif verdict == "SELL" and n_score >= 3:
                 warnings.append("Новостной фон позитивный против SELL")
 
-        # Сила валют (если есть)
         try:
             base, quote = split_pair_currencies(symbol)
             if base in CURRENCY_SYMBOLS and quote in CURRENCY_SYMBOLS:
@@ -1287,11 +1376,9 @@ def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=
         if cot_parts:
             macro_lines.append("🏛 COT: " + "; ".join(cot_parts))
 
-    # Проверка выходных
     if is_weekend_utc() and not is_crypto(symbol):
-        warnings.append("Выходные: форекс/металлы закрыты, котировки могут быть неактуальны")
+        warnings.append("Выходные: форекс закрыт, котировки могут быть неактуальны")
 
-    # Микроструктура (прокси)
     microstructure = []
     if price and atr:
         spread_proxy_pct = (atr / price) * 100.0 * 0.08
@@ -1365,11 +1452,9 @@ def evaluate_pair(symbol, timeframe=DEFAULT_TF, include_mtf=True, include_macro=
 def format_analysis(res):
     pair_str = format_pair(res["symbol"])
     tf = res["tf"]
-    price = res["price"]
     meta = res["meta"]
     source_txt = f"{meta.get('exchange', '?')} ({meta.get('screener', '?')})"
 
-    # ================= ГЛАВНОЕ (верх) =================
     lines = [
         f"🎯 {pair_str} | {tf} | ✅ Реальный рынок: {source_txt}",
         "━━━━━━━━━━━━━━━━━━━━",
@@ -1394,7 +1479,6 @@ def format_analysis(res):
         )
         lines.append(f"🚧 Ближ. сопротивление: {res_str} | поддержка: {sup_str}")
 
-    # ================= КОНТЕКСТ И ПОДТВЕРЖДЕНИЯ =================
     lines.append("\n📌 КОНТЕКСТ РЫНКА:")
     lines.append(f"• Режим: {res['regime']}")
     lines.append(
@@ -1421,7 +1505,6 @@ def format_analysis(res):
         for ml in res["macro_lines"]:
             lines.append(ml)
 
-    # ================= ВТОРОСТЕПЕННЫЕ ДЕТАЛИ (низ) =================
     lines.append("\n🔍 ВТОРОСТЕПЕННЫЕ ДЕТАЛИ:")
     lines.append(
         f"• Голоса индикаторов {tf}: Buy {res['buy_cnt']} | Sell {res['sell_cnt']} | Neutral {res['neutral_cnt']}"
@@ -1680,7 +1763,7 @@ def macro_command(update, context):
 
     if cot:
         lines.append("\n🏛 COT (CFTC, нетто некоммерческих позиций):")
-        for cur in ("USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD", "XAU", "XAG", "BTC"):
+        for cur in ("USD", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "NZD"):
             if cur in cot:
                 net = cot[cur]["net"]
                 label = "лонг 🟢" if net > 0 else ("шорт 🔴" if net < 0 else "нейтр ⚪")
@@ -1694,15 +1777,17 @@ def start_command(update, context):
     context.chat_data["tf"] = DEFAULT_TF
     text = (
         "Привет-привет! 👋 Я твой карманный теханалитик 🐾\n\n"
-        "Работаю только с реальными рынками (без OTC).\n\n"
+        "Работаю только с реальными рынками (без OTC) и только с 15 валютными парами:\n"
+        "EUR/USD, GBP/USD, USD/JPY, AUD/USD, USD/CAD, USD/CHF, EUR/GBP, EUR/JPY, GBP/JPY, "
+        "AUD/JPY, EUR/CHF, EUR/AUD, EUR/CAD, GBP/AUD, GBP/CAD.\n\n"
         "Что умею:\n"
-        "• /menu — кнопки с парами (EUR/USD, XAU/USD, BTC/USDT и др.)\n"
+        "• /menu — кнопки с парами\n"
         "• /signal EUR/USD 15m — разбор пары с калиброванной уверенностью\n"
-        "• /scan — выбрать лучшую пару среди всех\n"
+        "• /scan — выбрать лучшую пару среди всех 15\n"
         "• /stats — статистика, винрейт, Brier Score и калибровка\n"
         "• /news — экономический календарь (факт vs прогноз)\n"
         "• /strength — сила валют\n"
-        "• /macro — OI / Funding / COT\n\n"
+        "• /macro — COT и OI\n\n"
         "Таймфреймы: 1m, 5m, 15m, 30m, 1h, 2h, 4h, 1d\n"
         "Выбирай пару и погнали! 🚀"
     )
@@ -1728,7 +1813,14 @@ def signal_command(update, context):
     symbol = sanitize_symbol(context.args[0])
     if is_otc_symbol(symbol):
         update.effective_message.reply_text(
-            "🚫 OTC-пары отключены. Используй реальные: EUR/USD, GBP/USD, XAU/USD, BTC/USDT и т.д."
+            "🚫 OTC-пары отключены. Используй реальные: EUR/USD, GBP/USD и т.д."
+        )
+        return
+    if symbol not in PAIRS:
+        update.effective_message.reply_text(
+            f"⚠️ {format_pair(symbol)} не входит в список 15 отслеживаемых пар. "
+            "Выбери из меню ниже.",
+            reply_markup=main_keyboard(),
         )
         return
     tf = context.args[1].lower() if len(context.args) > 1 else context.chat_data.get("tf", DEFAULT_TF)
@@ -1740,14 +1832,20 @@ def signal_command(update, context):
 def scan_command(update, context):
     tf = context.chat_data.get("tf", DEFAULT_TF)
     update.effective_message.reply_text(
-        f"🎲 Кидаю кубик удачи и сканирую {len(WATCHLIST)} пар на {tf} (реальные рынки)..."
+        f"🎲 Кидаю кубик удачи и сканирую {len(WATCHLIST)} пар на {tf} (1 пакетный запрос)..."
     )
     send_fun_animation(context, update.effective_chat.id)
 
+    # 1 пакетный запрос вместо 15 отдельных
+    batch = fetch_multiple_tv(WATCHLIST, tf)
+
     prelim = []
     for p in WATCHLIST:
+        item = batch.get(p)
+        if not item:
+            continue
+        analysis, _meta = item
         try:
-            analysis, _meta = fetch_tv_analysis(p, tf)
             s = analysis.summary
             buy_c, sell_c = s.get("BUY", 0), s.get("SELL", 0)
             neut_c = s.get("NEUTRAL", 0)
@@ -1759,23 +1857,25 @@ def scan_command(update, context):
             prelim.append((p, conf, rec))
         except Exception:
             continue
-        time.sleep(0.08)
 
     if not prelim:
-        update.effective_message.reply_text("🙈 Не удалось получить котировки. Попробуйте позже.")
+        update.effective_message.reply_text(
+            "🙈 Не удалось получить котировки (возможно, временное ограничение TradingView 429). "
+            "Попробуй через минуту."
+        )
         return
 
     prelim.sort(key=lambda x: x[1], reverse=True)
-    candidates = [x[0] for x in prelim[:5]]
+    candidates = [x[0] for x in prelim[:3]]  # только ТОП-3 для глубокого разбора
 
     results = []
     for p in candidates:
         try:
-            res = evaluate_pair(p, tf, include_mtf=True, include_macro=True)
+            # лёгкий MTF (1 старший ТФ) и без макро, чтобы не спамить запросами
+            res = evaluate_pair(p, tf, include_mtf=True, include_macro=False, light_mtf=True)
             results.append(res)
         except Exception:
             continue
-        time.sleep(0.08)
 
     if not results:
         update.effective_message.reply_text("🙈 Не удалось завершить глубокий анализ. Попробуйте позже.")
@@ -1783,6 +1883,17 @@ def scan_command(update, context):
 
     results.sort(key=lambda r: r["score"], reverse=True)
     best = results[0]
+
+    # Макро-блок считаем только для лучшей пары
+    try:
+        best_full = evaluate_pair(
+            best["symbol"], tf, include_mtf=False, include_macro=True, light_mtf=False
+        )
+        if not best_full["mtf_parts"]:
+            best_full["mtf_parts"] = best["mtf_parts"]
+        best = best_full
+    except Exception as e:
+        print("[!] best macro enrich error:", e)
 
     if best["verdict"] in ("BUY", "SELL") and best["score"] >= 45:
         add_signal_to_log(
@@ -1854,7 +1965,6 @@ def stats_command(update, context):
                 f"(WIN {b['wins']}/{b['n']})"
             )
 
-    # Разбивка по парам
     checked = [x for x in log if x.get("checked") and x.get("outcome") in ("WIN", "LOSS")]
     by_pair = {}
     for x in checked:
@@ -1939,4 +2049,4 @@ def start_command_bot():
     dp.add_handler(CallbackQueryHandler(button_callback))
 
     updater.start_polling()
-    print("[OK] Бот с реальными данными и калибровкой слушает команды в Telegram")
+    print("[OK] Бот (15 пар, анти-429, калибровка) слушает команды в Telegram")
